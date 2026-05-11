@@ -1,0 +1,21 @@
+{
+
+  "lsp": {
+
+    "rust-analyzer": {
+
+      "initialization_options": {
+
+        "rustc": {
+
+          "source": "discover"
+
+        }
+
+      }
+
+    }
+
+  }
+
+}

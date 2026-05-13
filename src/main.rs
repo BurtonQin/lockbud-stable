@@ -7,11 +7,12 @@ extern crate rustc_middle;
 extern crate rustc_public;
 
 mod analysis;
+mod interest;
 
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::visit::Location;
 use rustc_public::mir::{LocalDecl, MirVisitor, Terminator, TerminatorKind};
-use rustc_public::ty::{RigidTy, Ty, TyKind};
+use rustc_public::ty::{AdtDef, RigidTy, Ty, TyKind};
 use rustc_public::{CompilerError, CrateDef};
 use rustc_public::{ItemKind, run};
 use std::collections::HashSet;
@@ -22,6 +23,10 @@ use std::process::ExitCode;
 
 use analysis::CallGraph;
 use analysis::{ControlFlowGraph, DominatorAnalysis, PostDominatorAnalysis};
+use rustc_public::visitor::{Visitable, Visitor};
+
+use crate::interest::StdSyncMutex;
+use analysis::TypeAnalyzer;
 
 fn main() -> ExitCode {
     let rustc_args: Vec<String> = std::env::args().collect();
@@ -43,19 +48,20 @@ fn start_demo() -> ControlFlow<()> {
     if crate_name != target_crate_name {
         return ControlFlow::Continue(());
     }
-    if let Some(entry_fn) = rustc_public::entry_fn()
-        && let Some(body) = entry_fn.body()
-    {
-        let cfg = ControlFlowGraph::new(&body);
-        eprintln!("{:?}", cfg.exits);
-        cfg.dump(&mut std::io::stderr()).ok();
-        let dominator_analysis = DominatorAnalysis::new(&cfg);
-        eprintln!("{}", dominator_analysis.dominates(0, 1));
-        let postdominator_analysis = PostDominatorAnalysis::new(&cfg);
-        eprintln!("{}", postdominator_analysis.post_dominates(0, 1));
-    }
+    // if let Some(entry_fn) = rustc_public::entry_fn()
+    //     && let Some(body) = entry_fn.body()
+    // {
+    //     let cfg = ControlFlowGraph::new(&body);
+    //     eprintln!("{:?}", cfg.exits);
+    //     cfg.dump(&mut std::io::stderr()).ok();
+    //     let dominator_analysis = DominatorAnalysis::new(&cfg);
+    //     eprintln!("{}", dominator_analysis.dominates(0, 1));
+    //     let postdominator_analysis = PostDominatorAnalysis::new(&cfg);
+    //     eprintln!("{}", postdominator_analysis.post_dominates(0, 1));
+    // }
+    //
 
-    if false {
+    if true {
         let crate_items = rustc_public::all_local_items();
         assert!(crate_items.len() > 0);
         let mut mono_items = vec![];
@@ -69,6 +75,21 @@ fn start_demo() -> ControlFlow<()> {
                 eprintln!("instance {}", item.name());
                 if instance.has_body() {
                     mono_items.push(instance);
+                    let mut type_analyzer = TypeAnalyzer::default();
+                    if let Some(body) = instance.body() {
+                        type_analyzer.visit_body(&body);
+                    }
+
+                    // if let Some(body) = instance.body() {
+                    //     for (local, local_decl) in body.local_decls() {
+                    //         let std_mutex_lock = StdSyncMutex::new(vec![
+                    //             "std".to_string(),
+                    //             "sync".to_string(),
+                    //             "Mutex".to_string(),
+                    //         ]);
+                    //         std_mutex_lock.match_lock_ty(&local_decl.ty.kind());
+                    //     }
+                    // }
                 }
             } else {
                 eprintln!("- {:?}: {:?}", item.name(), item.kind());
@@ -78,7 +99,7 @@ fn start_demo() -> ControlFlow<()> {
         // let entry_fn = rustc_public::entry_fn().unwrap();
         // let entry_instance = Instance::try_from(entry_fn).unwrap();
         // // analyze_instance(entry_instance);
-        if true {
+        if false {
             let mut callgraph = CallGraph::default();
             callgraph.analyze(&mono_items);
             eprintln!("Call graph:");
@@ -93,51 +114,53 @@ fn start_demo() -> ControlFlow<()> {
     ControlFlow::Break(())
 }
 
-fn analyze_instance(instance: Instance) {
-    eprintln!("--- Analyzing instance: {}", instance.name());
-    eprintln!("  - Mangled name: {}", instance.mangled_name());
-    eprintln!("  - FnABI: {:?}", instance.fn_abi().unwrap());
+fn lock_matcher() {}
 
-    let body = instance.body().unwrap();
-    let mut visitor = Visitor {
-        locals: body.locals(),
-        tys: Default::default(),
-        fn_calls: Default::default(),
-    };
-    visitor.visit_body(&body);
-    visitor
-        .tys
-        .iter()
-        .for_each(|ty| eprintln!("  - Visited: {ty}"));
-    visitor
-        .fn_calls
-        .iter()
-        .for_each(|instance| eprintln!("  - Call: {}", instance.name()));
+// fn analyze_instance(instance: Instance) {
+//     eprintln!("--- Analyzing instance: {}", instance.name());
+//     eprintln!("  - Mangled name: {}", instance.mangled_name());
+//     eprintln!("  - FnABI: {:?}", instance.fn_abi().unwrap());
 
-    body.dump(&mut stdout().lock(), &instance.name()).unwrap();
-}
+//     let body = instance.body().unwrap();
+//     let mut visitor = Visitor {
+//         locals: body.locals(),
+//         tys: Default::default(),
+//         fn_calls: Default::default(),
+//     };
+//     visitor.visit_body(&body);
+//     visitor
+//         .tys
+//         .iter()
+//         .for_each(|ty| eprintln!("  - Visited: {ty}"));
+//     visitor
+//         .fn_calls
+//         .iter()
+//         .for_each(|instance| eprintln!("  - Call: {}", instance.name()));
 
-struct Visitor<'a> {
-    locals: &'a [LocalDecl],
-    tys: HashSet<Ty>,
-    fn_calls: HashSet<Instance>,
-}
+//     body.dump(&mut stdout().lock(), &instance.name()).unwrap();
+// }
 
-impl<'a> MirVisitor for Visitor<'a> {
-    fn visit_terminator(&mut self, term: &Terminator, _location: Location) {
-        match term.kind {
-            TerminatorKind::Call { ref func, .. } => {
-                let op_ty = func.ty(self.locals).unwrap();
-                let TyKind::RigidTy(RigidTy::FnDef(def, args)) = op_ty.kind() else {
-                    return;
-                };
-                self.fn_calls.insert(Instance::resolve(def, &args).unwrap());
-            }
-            _ => {}
-        }
-    }
+// struct Visitor<'a> {
+//     locals: &'a [LocalDecl],
+//     tys: HashSet<Ty>,
+//     fn_calls: HashSet<Instance>,
+// }
 
-    fn visit_ty(&mut self, ty: &Ty, _location: Location) {
-        self.tys.insert(*ty);
-    }
-}
+// impl<'a> MirVisitor for Visitor<'a> {
+//     fn visit_terminator(&mut self, term: &Terminator, _location: Location) {
+//         match term.kind {
+//             TerminatorKind::Call { ref func, .. } => {
+//                 let op_ty = func.ty(self.locals).unwrap();
+//                 let TyKind::RigidTy(RigidTy::FnDef(def, args)) = op_ty.kind() else {
+//                     return;
+//                 };
+//                 self.fn_calls.insert(Instance::resolve(def, &args).unwrap());
+//             }
+//             _ => {}
+//         }
+//     }
+
+//     fn visit_ty(&mut self, ty: &Ty, _location: Location) {
+//         self.tys.insert(*ty);
+//     }
+// }

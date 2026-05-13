@@ -21,6 +21,7 @@ use std::ops::ControlFlow;
 use std::process::ExitCode;
 
 use analysis::CallGraph;
+use analysis::{ControlFlowGraph, DominatorAnalysis, PostDominatorAnalysis};
 
 fn main() -> ExitCode {
     let rustc_args: Vec<String> = std::env::args().collect();
@@ -42,37 +43,50 @@ fn start_demo() -> ControlFlow<()> {
     if crate_name != target_crate_name {
         return ControlFlow::Continue(());
     }
-
-    let crate_items = rustc_public::all_local_items();
-    assert!(crate_items.len() > 0);
-    let mut mono_items = vec![];
-    for item in crate_items {
-        // eprintln!("{}", item.name());
-        // if item.requires_monomorphization() {
-        //     continue;
-        // }
-        // eprintln!("{:?}", item);
-        if let Ok(instance) = Instance::try_from(item) {
-            eprintln!("instance {}", item.name());
-            if instance.has_body() {
-                mono_items.push(instance);
-            }
-        } else {
-            eprintln!("- {:?}: {:?}", item.name(), item.kind());
-        }
+    if let Some(entry_fn) = rustc_public::entry_fn()
+        && let Some(body) = entry_fn.body()
+    {
+        let cfg = ControlFlowGraph::new(&body);
+        eprintln!("{:?}", cfg.exits);
+        cfg.dump(&mut std::io::stderr()).ok();
+        let dominator_analysis = DominatorAnalysis::new(&cfg);
+        eprintln!("{}", dominator_analysis.dominates(0, 1));
+        let postdominator_analysis = PostDominatorAnalysis::new(&cfg);
+        eprintln!("{}", postdominator_analysis.post_dominates(0, 1));
     }
 
-    // let entry_fn = rustc_public::entry_fn().unwrap();
-    // let entry_instance = Instance::try_from(entry_fn).unwrap();
-    // // analyze_instance(entry_instance);
-    if true {
-        let mut callgraph = CallGraph::default();
-        callgraph.analyze(&mono_items);
-        eprintln!("Call graph:");
-        for (caller, callsites) in &callgraph.edges {
-            eprintln!("- {:?}", caller.def.def_id().name());
-            for callsite in callsites {
-                eprintln!("  -> {:?}", callsite.kind);
+    if false {
+        let crate_items = rustc_public::all_local_items();
+        assert!(crate_items.len() > 0);
+        let mut mono_items = vec![];
+        for item in crate_items {
+            // eprintln!("{}", item.name());
+            // if item.requires_monomorphization() {
+            //     continue;
+            // }
+            // eprintln!("{:?}", item);
+            if let Ok(instance) = Instance::try_from(item) {
+                eprintln!("instance {}", item.name());
+                if instance.has_body() {
+                    mono_items.push(instance);
+                }
+            } else {
+                eprintln!("- {:?}: {:?}", item.name(), item.kind());
+            }
+        }
+
+        // let entry_fn = rustc_public::entry_fn().unwrap();
+        // let entry_instance = Instance::try_from(entry_fn).unwrap();
+        // // analyze_instance(entry_instance);
+        if true {
+            let mut callgraph = CallGraph::default();
+            callgraph.analyze(&mono_items);
+            eprintln!("Call graph:");
+            for (caller, callsites) in &callgraph.edges {
+                eprintln!("- {:?}", caller.def.def_id().name());
+                for callsite in callsites {
+                    eprintln!("  -> {:?}", callsite.kind);
+                }
             }
         }
     }

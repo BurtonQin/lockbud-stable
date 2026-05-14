@@ -1,5 +1,5 @@
-use petgraph::algo::dominators::simple_fast;
 use petgraph::algo::dominators::Dominators;
+use petgraph::algo::dominators::simple_fast;
 use petgraph::prelude::NodeIndex;
 use petgraph::visit::Reversed;
 

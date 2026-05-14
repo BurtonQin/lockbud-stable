@@ -1,0 +1,484 @@
+use rustc_public::CrateDef;
+use rustc_public::mir::mono::Instance;
+use rustc_public::mir::{
+    AggregateKind, Body, LocalDecl, Operand, Place, Rvalue, StatementKind, TerminatorKind,
+};
+use rustc_public::ty::{RigidTy, TyKind};
+
+use super::escape::EscapeKind;
+use super::global_index::GlobalResourceIndex;
+use super::local_flow::{LocalResourceFlow, kind_from_constructor_name};
+use super::operation::ResourceOperationKind;
+use super::place::{AbstractPlace, MirLocation};
+use super::resource::{ResourceId, ResourceOrigin, classify_channel_kind, classify_resource_kind};
+use super::struct_index::StructResourceIndex;
+use super::summary::{AdtConcurrencySummary, ReceiverKind, ResourceAccess, SharedMethodSummary};
+
+#[derive(Clone, Debug, Default)]
+pub struct ResourceIdentityAnalysis {
+    pub globals: GlobalResourceIndex,
+    pub structs: StructResourceIndex,
+}
+
+impl ResourceIdentityAnalysis {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn analyze_instance(&self, instance: Instance) -> Option<LocalResourceFlow> {
+        let body = instance.body()?;
+        Some(self.analyze_body(&instance.name(), &body))
+    }
+
+    pub fn analyze_body(&self, function: &str, body: &Body) -> LocalResourceFlow {
+        let locals = body.locals();
+        let mut flow = LocalResourceFlow::new();
+        seed_argument_resources(function, body, &mut flow);
+
+        for (bb, block) in body.blocks.iter().enumerate() {
+            for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+                let loc = MirLocation::statement(bb, stmt_idx);
+                match &stmt.kind {
+                    StatementKind::Assign(dst, rvalue) => {
+                        self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
+                    }
+                    StatementKind::StorageDead(local) => {
+                        flow.borrow_origin.remove(local);
+                    }
+                    StatementKind::SetDiscriminant { .. }
+                    | StatementKind::FakeRead(_, _)
+                    | StatementKind::StorageLive(_)
+                    | StatementKind::Retag(_, _)
+                    | StatementKind::PlaceMention(_)
+                    | StatementKind::AscribeUserType { .. }
+                    | StatementKind::Coverage(_)
+                    | StatementKind::Intrinsic(_)
+                    | StatementKind::ConstEvalCounter
+                    | StatementKind::Nop => {}
+                }
+            }
+
+            self.process_terminator(
+                function,
+                MirLocation::terminator(bb),
+                locals,
+                &mut flow,
+                &block.terminator.kind,
+            );
+        }
+
+        flow
+    }
+
+    pub fn summarize_shared_method(
+        &self,
+        adt_path: &str,
+        method: &str,
+        flow: &LocalResourceFlow,
+    ) -> SharedMethodSummary {
+        let mut summary = SharedMethodSummary::shared(method);
+        for op in &flow.operations {
+            for resource in &op.resources {
+                if matches!(
+                    &resource.origin,
+                    ResourceOrigin::StructField {
+                        adt_path: resource_adt,
+                        ..
+                    } if resource_adt == adt_path
+                ) {
+                    summary.accesses.push(ResourceAccess {
+                        place: op.receiver.clone(),
+                        resource: resource.clone(),
+                        operation: op.kind.clone(),
+                    });
+                    if matches!(
+                        op.kind,
+                        ResourceOperationKind::Lock
+                            | ResourceOperationKind::TryLock
+                            | ResourceOperationKind::RwRead
+                            | ResourceOperationKind::RwWrite
+                    ) {
+                        summary.lock_sequence.push(resource.clone());
+                    }
+                    if matches!(
+                        op.kind,
+                        ResourceOperationKind::AtomicLoad
+                            | ResourceOperationKind::AtomicStore
+                            | ResourceOperationKind::AtomicSwap
+                            | ResourceOperationKind::AtomicCompareExchange
+                            | ResourceOperationKind::AtomicFetchAdd
+                            | ResourceOperationKind::AtomicFetchSub
+                            | ResourceOperationKind::AtomicFetchAnd
+                            | ResourceOperationKind::AtomicFetchOr
+                            | ResourceOperationKind::AtomicFetchXor
+                    ) {
+                        summary.atomic_ops.push(op.clone());
+                    }
+                    if matches!(
+                        op.kind,
+                        ResourceOperationKind::Send
+                            | ResourceOperationKind::Recv
+                            | ResourceOperationKind::TryRecv
+                    ) {
+                        summary.channel_ops.push(op.clone());
+                    }
+                }
+            }
+        }
+        summary
+    }
+
+    pub fn summarize_adt(
+        &self,
+        adt_path: &str,
+        methods: Vec<SharedMethodSummary>,
+    ) -> AdtConcurrencySummary {
+        let mut summary = AdtConcurrencySummary::new(adt_path);
+        summary.sync_assumption = if methods
+            .iter()
+            .any(|method| method.receiver_kind == ReceiverKind::SharedSelf)
+        {
+            super::summary::SyncAssumption::AssumedSyncBecauseSharedMethods
+        } else {
+            super::summary::SyncAssumption::Unknown
+        };
+        summary.resource_fields = self
+            .structs
+            .resources_for_adt(adt_path)
+            .into_iter()
+            .cloned()
+            .collect();
+        summary.shared_methods = methods;
+        summary.detect_lock_order_risks();
+        summary
+    }
+
+    fn process_assignment(
+        &self,
+        function: &str,
+        loc: MirLocation,
+        locals: &[LocalDecl],
+        flow: &mut LocalResourceFlow,
+        dst: &Place,
+        rvalue: &Rvalue,
+    ) {
+        let dst_place = AbstractPlace::from_mir_place(dst);
+        match rvalue {
+            Rvalue::Use(operand) => {
+                if let Some(src) = operand_place(operand) {
+                    flow.copy_place(dst_place, &src);
+                }
+            }
+            Rvalue::CopyForDeref(place) => {
+                flow.copy_place(dst_place, &AbstractPlace::from_mir_place(place));
+            }
+            Rvalue::Ref(_, _, place) | Rvalue::AddressOf(_, place) => {
+                if dst.projection.is_empty() {
+                    flow.borrow_place(dst.local, AbstractPlace::from_mir_place(place));
+                } else {
+                    flow.copy_place(dst_place, &AbstractPlace::from_mir_place(place));
+                }
+            }
+            Rvalue::Aggregate(kind, operands) => {
+                let fields: Vec<_> = operands.iter().filter_map(operand_place).collect();
+                if matches!(kind, AggregateKind::Closure(_, _)) {
+                    flow.closure_aggregate(loc, dst_place, &fields);
+                } else {
+                    flow.aggregate_fields(dst_place, &fields);
+                }
+            }
+            Rvalue::ThreadLocalRef(item) => {
+                let def_path = item.name();
+                let ty = format!("{:?}", item.ty());
+                let resource = self.globals.get_or_unknown_static(&def_path, &ty);
+                flow.insert_direct(dst_place, resource);
+            }
+            Rvalue::Cast(_, operand, _)
+            | Rvalue::UnaryOp(_, operand)
+            | Rvalue::Repeat(operand, _)
+            | Rvalue::ShallowInitBox(operand, _) => {
+                if let Some(src) = operand_place(operand) {
+                    flow.copy_place(dst_place, &src);
+                }
+            }
+            Rvalue::BinaryOp(_, left, right) | Rvalue::CheckedBinaryOp(_, left, right) => {
+                if let Some(src) = operand_place(left) {
+                    flow.copy_place(dst_place.clone(), &src);
+                }
+                if let Some(src) = operand_place(right) {
+                    flow.copy_place(dst_place, &src);
+                }
+            }
+            Rvalue::Len(_) | Rvalue::Discriminant(_) => {}
+        }
+
+        if let Ok(ty) = dst.ty(locals) {
+            let ty_string = format!("{ty:?}");
+            if let Some(kind) = classify_resource_kind(&ty_string) {
+                let resource = ResourceId {
+                    kind,
+                    origin: ResourceOrigin::Unknown {
+                        ty: ty_string,
+                        reason: "resource-like assignment without constructor summary".to_string(),
+                    },
+                };
+                flow.insert_contained(AbstractPlace::from_mir_place(dst), resource);
+            }
+        }
+        let _ = function;
+    }
+
+    fn process_terminator(
+        &self,
+        function: &str,
+        loc: MirLocation,
+        locals: &[LocalDecl],
+        flow: &mut LocalResourceFlow,
+        terminator: &TerminatorKind,
+    ) {
+        match terminator {
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                ..
+            } => {
+                let callee = callee_name(func, locals).unwrap_or_else(|| "<unknown>".to_string());
+                let arg_places: Vec<_> = args.iter().filter_map(operand_place).collect();
+                let dest = AbstractPlace::from_mir_place(destination);
+                self.apply_call_summary(
+                    function,
+                    loc,
+                    locals,
+                    flow,
+                    &callee,
+                    args,
+                    &arg_places,
+                    dest,
+                );
+            }
+            TerminatorKind::Return => {
+                let ret = AbstractPlace::Local(rustc_public::mir::RETURN_LOCAL);
+                for resource in flow.resources_of(&ret) {
+                    flow.escapes.push(super::escape::ResourceEscape {
+                        loc,
+                        resource,
+                        kind: EscapeKind::Returned,
+                    });
+                }
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let dropped = AbstractPlace::from_mir_place(place);
+                let resources = flow.guard_sources_of(&dropped);
+                if !resources.is_empty() {
+                    flow.record_operation(
+                        loc,
+                        ResourceOperationKind::UnlockByDrop,
+                        dropped,
+                        resources,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_call_summary(
+        &self,
+        function: &str,
+        loc: MirLocation,
+        locals: &[LocalDecl],
+        flow: &mut LocalResourceFlow,
+        callee: &str,
+        args: &[Operand],
+        arg_places: &[AbstractPlace],
+        dest: AbstractPlace,
+    ) {
+        if let Some(kind) = kind_from_constructor_name(callee) {
+            let ty = dest_ty_string(&dest, locals).unwrap_or_else(|| callee.to_string());
+            flow.create_local_resource(function, loc, ty, kind, dest);
+            return;
+        }
+
+        if callee.contains("mpsc") && callee.contains("channel") {
+            flow.create_channel(function, loc, dest, classify_channel_kind(callee));
+            return;
+        }
+
+        if is_resource_wrapper_new(callee) {
+            if let Some(src) = arg_places.first() {
+                flow.wrap_resource(dest, src);
+            }
+            return;
+        }
+
+        if is_clone(callee) {
+            if let Some(src) = arg_places.first() {
+                flow.clone_resource_handle(dest, src);
+            }
+            return;
+        }
+
+        if is_unwrap_or_expect(callee) {
+            if let Some(src) = arg_places.first() {
+                flow.unwrap_result(dest, src);
+            }
+            return;
+        }
+
+        if let Some(kind) = lock_operation_kind(callee) {
+            if let Some(receiver) = arg_places.first() {
+                flow.lock_operation(loc, kind, receiver.clone(), dest);
+            }
+            return;
+        }
+
+        if let Some(kind) = atomic_operation_kind(callee) {
+            if let Some(receiver) = arg_places.first() {
+                flow.atomic_operation(loc, kind, receiver.clone());
+            }
+            return;
+        }
+
+        if let Some(kind) = channel_operation_kind(callee) {
+            if let Some(receiver) = arg_places.first() {
+                let receiver = flow.resolve_place(receiver);
+                let resources = flow.resources_of(&receiver);
+                flow.record_operation(loc, kind, receiver, resources);
+            }
+            return;
+        }
+
+        if callee.contains("thread") && callee.contains("spawn") {
+            if let Some(closure) = arg_places.first() {
+                flow.thread_spawn(loc, closure.clone());
+            }
+            return;
+        }
+
+        let has_resources = arg_places
+            .iter()
+            .any(|arg| !flow.resources_of(arg).is_empty());
+        if has_resources {
+            flow.unknown_call(loc, callee, arg_places);
+        }
+        if let Some(ty) = dest_ty_string(&dest, locals) {
+            if classify_resource_kind(&ty).is_some() {
+                flow.insert_direct(
+                    dest,
+                    ResourceId::unknown(ty, format!("unknown return from {callee}")),
+                );
+            }
+        }
+        let _ = args;
+    }
+}
+
+fn seed_argument_resources(function: &str, body: &Body, flow: &mut LocalResourceFlow) {
+    for (local, decl) in body.local_decls().take(body.arg_locals().len() + 1).skip(1) {
+        let ty = format!("{:?}", decl.ty);
+        if let Some(kind) = classify_resource_kind(&ty) {
+            flow.insert_contained(
+                AbstractPlace::Local(local),
+                ResourceId {
+                    kind,
+                    origin: ResourceOrigin::Argument {
+                        function: function.to_string(),
+                        local,
+                        ty,
+                    },
+                },
+            );
+        }
+    }
+}
+
+fn operand_place(operand: &Operand) -> Option<AbstractPlace> {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => Some(AbstractPlace::from_mir_place(place)),
+        Operand::Constant(_) | Operand::RuntimeChecks(_) => None,
+    }
+}
+
+fn callee_name(func: &Operand, locals: &[LocalDecl]) -> Option<String> {
+    let func_ty = func.ty(locals).ok()?;
+    match func_ty.kind() {
+        TyKind::RigidTy(RigidTy::FnDef(def, args)) => Instance::resolve(def, &args)
+            .map(|instance| instance.name())
+            .ok()
+            .or_else(|| Some(format!("{def:?}"))),
+        _ => Some(format!("{func_ty:?}")),
+    }
+}
+
+fn dest_ty_string(dest: &AbstractPlace, locals: &[LocalDecl]) -> Option<String> {
+    match dest {
+        AbstractPlace::Local(local) => locals.get(*local).map(|decl| format!("{:?}", decl.ty)),
+        _ => None,
+    }
+}
+
+fn is_resource_wrapper_new(name: &str) -> bool {
+    (name.contains("Arc") || name.contains("Rc") || name.contains("Box")) && name.contains("new")
+}
+
+fn is_clone(name: &str) -> bool {
+    name.contains("clone") || name.contains("Clone")
+}
+
+fn is_unwrap_or_expect(name: &str) -> bool {
+    name.contains("unwrap") || name.contains("expect")
+}
+
+fn lock_operation_kind(name: &str) -> Option<ResourceOperationKind> {
+    if name.contains("try_lock") || name.contains("try_read") || name.contains("try_write") {
+        Some(ResourceOperationKind::TryLock)
+    } else if name.contains("Mutex") && name.contains("lock") {
+        Some(ResourceOperationKind::Lock)
+    } else if name.contains("RwLock") && name.contains("read") {
+        Some(ResourceOperationKind::RwRead)
+    } else if name.contains("RwLock") && name.contains("write") {
+        Some(ResourceOperationKind::RwWrite)
+    } else {
+        None
+    }
+}
+
+fn atomic_operation_kind(name: &str) -> Option<ResourceOperationKind> {
+    if !name.contains("Atomic") {
+        return None;
+    }
+    if name.contains("compare_exchange") {
+        Some(ResourceOperationKind::AtomicCompareExchange)
+    } else if name.contains("fetch_add") {
+        Some(ResourceOperationKind::AtomicFetchAdd)
+    } else if name.contains("fetch_sub") {
+        Some(ResourceOperationKind::AtomicFetchSub)
+    } else if name.contains("fetch_and") {
+        Some(ResourceOperationKind::AtomicFetchAnd)
+    } else if name.contains("fetch_or") {
+        Some(ResourceOperationKind::AtomicFetchOr)
+    } else if name.contains("fetch_xor") {
+        Some(ResourceOperationKind::AtomicFetchXor)
+    } else if name.contains("swap") {
+        Some(ResourceOperationKind::AtomicSwap)
+    } else if name.contains("store") {
+        Some(ResourceOperationKind::AtomicStore)
+    } else if name.contains("load") {
+        Some(ResourceOperationKind::AtomicLoad)
+    } else {
+        None
+    }
+}
+
+fn channel_operation_kind(name: &str) -> Option<ResourceOperationKind> {
+    if name.contains("send") {
+        Some(ResourceOperationKind::Send)
+    } else if name.contains("try_recv") {
+        Some(ResourceOperationKind::TryRecv)
+    } else if name.contains("recv") {
+        Some(ResourceOperationKind::Recv)
+    } else {
+        None
+    }
+}

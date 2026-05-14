@@ -12576,3 +12576,158 @@ Handles all relevant MIR constructs with correct ordering (uses before defs in e
 | `test_lv_storage_dead_kills` | `StorageDead` kill prevents backward propagation past it |
 | `test_lv_return_local` | `RETURN_LOCAL` is live at the block containing `Return` |
 | `test_lv_convergence_stress` | 6-block loop+diamond — verifies fixpoint convergence |
+
+---
+
+## User (checkpoint)
+
+Implement 1-B `ReachingDefinitionAnalysis`.
+
+## Assistant
+
+Implemented 1-B `ReachingDefinitionAnalysis` — a forward bit-vector dataflow analysis.
+
+### What was done
+
+1. Added `PartialOrd, Ord` derives to `MirLocation` in `extension.rs` (needed for `BTreeSet<Definition>`).
+2. Created `src/analysis/dataflow/reaching_defs.rs` with:
+   - `Definition` — a `(Local, MirLocation)` pair with `Ord`, `Eq`, `Hash` derives.
+   - `ReachingTransfer` — per-block `defs` (GEN) and `kill_locals` (KILL) for the test path.
+   - `ReachingDefinitionAnalysis` — the fixpoint result with `in_` and `out_` vectors.
+   - `compute_transfer` — MIR transfer function that scans assignments and call destinations.
+3. Updated `src/analysis/dataflow/mod.rs` to export the new types.
+4. Updated `src/analysis.rs` to re-export.
+
+### Implementation details
+
+**Dataflow equations** (forward):
+```text
+in_[b]  = ⋃ { out_[p]  |  p ∈ predecessors(b) }     (in_[entry] = ∅)
+out_[b] = defs[b]  ∪  (in_[b] \ kill_locals[b])
+```
+
+**Approach**: Instead of pre-enumerating all definition sites for the kill set, we use `kill_locals: HashSet<Local>`. Any incoming definition whose `.local` is in `kill_locals` gets removed. This avoids needing to know all definitions up front.
+
+**MIR transfer function** (`compute_transfer`):
+- Processes statements in order within each block.
+- Direct assignments (`Assign` with no projection) create new definitions.
+- Projected assignments (e.g. `x.f = v`) are NOT treated as kills (read-modify-write).
+- `Call` terminators with a bare local destination create definitions.
+- Only the *last* definition of each local in a block survives into `defs[b]`.
+
+**API**:
+| Method | Purpose |
+|--------|---------|
+| `new(cfg, body)` | Compute from real MIR — requires compiler driver |
+| `from_transfer(cfg, transfer)` | Compute from pre-built `ReachingTransfer` slice — used by tests |
+| `definitions_at(local, bb)` | Returns all definitions of `local` reaching the entry of `bb` |
+| `all_definitions_at(bb)` | Returns `&BTreeSet<Definition>` reaching the entry of `bb` |
+| `all_definitions_at_exit(bb)` | Returns `&BTreeSet<Definition>` reaching the exit of `bb` |
+
+### Code changes
+
+`MirLocation` gained `PartialOrd, Ord`:
+
+```lockbud-stable/src/analysis/extension.rs#L11-14
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MirLocation {
+    pub block_id: usize,
+    pub inst_id: Option<usize>,
+}
+```
+
+New types in `reaching_defs.rs`:
+
+```lockbud-stable/src/analysis/dataflow/reaching_defs.rs#L44-57
+pub struct Definition {
+    pub local: Local,
+    pub location: MirLocation,
+}
+```
+
+```lockbud-stable/src/analysis/dataflow/reaching_defs.rs#L73-80
+pub struct ReachingTransfer {
+    pub defs: BTreeSet<Definition>,
+    pub kill_locals: HashSet<Local>,
+}
+```
+
+```lockbud-stable/src/analysis/dataflow/reaching_defs.rs#L86-92
+pub struct ReachingDefinitionAnalysis {
+    pub in_: Vec<BTreeSet<Definition>>,
+    pub out_: Vec<BTreeSet<Definition>>,
+}
+```
+
+### Test coverage — 7 unit tests
+
+| Test | What it verifies |
+|------|-----------------|
+| `test_rd_single_def` | One assignment reaches all subsequent blocks |
+| `test_rd_kill_redef` | Redefinition kills the previous definition |
+| `test_rd_branch_merge` | Both branch definitions reach the join point |
+| `test_rd_loop` | Definition inside loop reaches its own header via back-edge (fixpoint) |
+| `test_rd_definitions_at_query` | `definitions_at` correctly filters by local |
+| `test_rd_multiple_locals` | Two locals defined independently; neither kills the other |
+| `test_rd_same_block_kill` | Two defs of same local in one block → only the last survives to `defs[b]` |
+
+**Total test count: 67 (60 previous + 7 new) — all passing.**
+
+---
+
+## User (checkpoint)
+
+Implement 1-C `AvailableExpressionAnalysis`.
+
+## Assistant
+
+Implemented 1-C `AvailableExpressionAnalysis` — a forward MUST (intersection-based) dataflow analysis.
+
+### Files changed/created
+
+| File | Action |
+|------|--------|
+| `src/analysis/dataflow/available_exprs.rs` | Created — 424 lines |
+| `src/analysis/dataflow/mod.rs` | Added `available_exprs` module and re-exports |
+| `src/analysis.rs` | Re-exports `AvailableExpressionAnalysis`, `AvailableTransfer`, `Expression` |
+
+### Key design: `Expression` wrapper
+
+Since `Rvalue` may not implement `Hash`/`Eq`/`Ord`, `Expression` uses a `repr: String` (the `Debug` format of the `Rvalue`) for equality, hashing, and ordering. The `read_locals: Vec<Local>` field tracks which locals the expression depends on (for kill computation) but does NOT affect equality — two `Expression`s with the same `repr` are identical regardless of `read_locals`.
+
+- `Expression::test(label, read_locals)` — test constructor
+- `Expression::from_rvalue(rvalue)` — production constructor
+
+### Dataflow
+
+```text
+in_[b]  = ∩ { out_[p]  |  p ∈ predecessors(b) }     (in_[entry] = ∅)
+out_[b] = defs[b]  ∪  { e ∈ in_[b] | e.read_locals ∩ kill_locals[b] = ∅ }
+```
+
+Forward, intersection at merge points (MUST analysis). Kills expressions whose `read_locals` intersect the block's `kill_locals`.
+
+### API
+
+| Method | Purpose |
+|--------|---------|
+| `new(cfg, body)` | Production — requires compiler driver |
+| `from_transfer(cfg, transfer)` | Test path — accepts pre-built `AvailableTransfer` |
+| `is_available_at(expr, bb)` | `true` if `&Rvalue` is available at entry of `bb` |
+| `is_expr_available_at(expr, bb)` | `true` if `&Expression` is available at entry of `bb` |
+| `available_at(bb)` | `&BTreeSet<Expression>` at entry of `bb` |
+| `available_at_exit(bb)` | `&BTreeSet<Expression>` at exit of `bb` |
+
+### Test coverage — 7 new tests
+
+| Test | Verifies |
+|------|----------|
+| `test_ae_simple` | `a + b` available after assignment, propagates forward |
+| `test_ae_killed_by_write` | Writing `a` kills `a + b` (arrives at entry, removed in block) |
+| `test_ae_branch_intersect` | Expression only on one branch → NOT at join (MUST) |
+| `test_ae_both_branches_have_expr` | Same expression on both branches → available at join |
+| `test_ae_loop_kill` | Expression killed in loop → not available at header after fixpoint |
+| `test_ae_is_expr_available_at` | Scalar query agrees with set query |
+| `test_ae_different_expr_same_locals` | Two exprs with same read_locals killed together |
+
+**Total test count: 74 (67 previous + 7 new) — all passing.**

@@ -8,7 +8,7 @@ use rustc_public::mir::{BasicBlockIdx, Body, UnwindAction};
 ///
 /// `inst_id = None`  → the block's terminator.
 /// `inst_id = Some(i)` → the i-th statement of the block.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MirLocation {
     pub block_id: usize,
     pub inst_id: Option<usize>,

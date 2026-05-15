@@ -4,7 +4,7 @@ use rustc_public::mir::Local;
 
 use super::escape::{EscapeKind, ResourceEscape};
 use super::operation::{ResourceOperation, ResourceOperationKind, ResourceSet};
-use super::place::{AbstractPlace, FieldPath, MirLocation};
+use super::place::{AbstractPlace, MirLocation};
 use super::query::{ResourceAliasKind, compare_resource_sets};
 use super::resource::{
     ChannelEndpointKind, ChannelKind, ResourceId, ResourceKind, ResourceOrigin,
@@ -415,8 +415,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-    use crate::analysis::resource::AtomicKind;
+    use crate::analysis::resource::place::FieldPath;
     use crate::analysis::resource::query::ResourceAliasKind;
+    use crate::analysis::resource::resource::AtomicKind;
     use crate::analysis::resource::struct_index::StructResourceIndex;
     use crate::analysis::resource::summary::{
         AdtConcurrencySummary, ResourceAccess, SharedMethodSummary,

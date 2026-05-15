@@ -15,20 +15,3 @@ pub mod resource;
 pub mod struct_index;
 pub mod summary;
 pub mod warning;
-
-pub use analysis::ResourceIdentityAnalysis;
-pub use escape::{EscapeKind, ResourceEscape};
-pub use global_index::GlobalResourceIndex;
-pub use local_flow::LocalResourceFlow;
-pub use operation::{ResourceOperation, ResourceOperationKind, ResourceSet};
-pub use place::{AbstractPlace, FieldKey, FieldPath, MirLocation};
-pub use query::{ResourceAliasKind, compare_resource_sets};
-pub use resource::{
-    AtomicKind, ChannelEndpointKind, ChannelKind, ResourceId, ResourceKind, ResourceOrigin,
-};
-pub use struct_index::{FieldResource, StructResourceIndex};
-pub use summary::{
-    AdtConcurrencyFinding, AdtConcurrencySummary, MethodCall, ReceiverKind, ResourceAccess,
-    SharedMethodSummary, SyncAssumption,
-};
-pub use warning::ResourceWarning;

@@ -22,6 +22,7 @@ use std::ops::ControlFlow;
 use std::process::ExitCode;
 
 use analysis::CallGraph;
+use analysis::resource::analysis::ResourceIdentityAnalysis;
 use analysis::{ControlFlowGraph, DominatorAnalysis, PostDominatorAnalysis};
 use rustc_public::visitor::{Visitable, Visitor};
 
@@ -74,22 +75,35 @@ fn start_demo() -> ControlFlow<()> {
             if let Ok(instance) = Instance::try_from(item) {
                 eprintln!("instance {}", item.name());
                 if instance.has_body() {
-                    mono_items.push(instance);
+                    mono_items.push(instance.clone());
                     let mut type_analyzer = TypeAnalyzer::default();
                     if let Some(body) = instance.body() {
                         type_analyzer.visit_body(&body);
                     }
 
-                    // if let Some(body) = instance.body() {
-                    //     for (local, local_decl) in body.local_decls() {
-                    //         let std_mutex_lock = StdSyncMutex::new(vec![
-                    //             "std".to_string(),
-                    //             "sync".to_string(),
-                    //             "Mutex".to_string(),
-                    //         ]);
-                    //         std_mutex_lock.match_lock_ty(&local_decl.ty.kind());
-                    //     }
-                    // }
+                    let resource_analysis = ResourceIdentityAnalysis::new();
+                    if let Some(flow) = resource_analysis.analyze_instance(instance) {
+                        if !flow.operations.is_empty() {
+                            eprintln!("  resource operations: {}", flow.operations.len());
+                            for op in &flow.operations {
+                                eprintln!(
+                                    "    {:?} at bb={} stmt={}",
+                                    op.kind, op.loc.bb, op.loc.stmt
+                                );
+                            }
+                        }
+                        if !flow.escapes.is_empty() {
+                            eprintln!("  resource escapes: {}", flow.escapes.len());
+                            for esc in &flow.escapes {
+                                eprintln!("    {:?} resource={:?}", esc.kind, esc.resource.origin);
+                            }
+                        }
+                        if !flow.warnings.is_empty() {
+                            for warning in &flow.warnings {
+                                eprintln!("  warning: {:?}", warning);
+                            }
+                        }
+                    }
                 }
             } else {
                 eprintln!("- {:?}: {:?}", item.name(), item.kind());

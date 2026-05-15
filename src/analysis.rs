@@ -13,5 +13,4 @@ pub use dataflow::{
 };
 pub use dominator::{DominatorAnalysis, PostDominatorAnalysis};
 pub use extension::ControlFlowGraph;
-pub use resource::ResourceIdentityAnalysis;
 pub use visitor::TypeAnalyzer;

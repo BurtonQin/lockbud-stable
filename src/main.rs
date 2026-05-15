@@ -75,38 +75,40 @@ fn start_demo() -> ControlFlow<()> {
             if let Ok(instance) = Instance::try_from(item) {
                 eprintln!("instance {}", item.name());
                 if instance.has_body() {
-                    mono_items.push(instance.clone());
-                    let mut type_analyzer = TypeAnalyzer::default();
-                    if let Some(body) = instance.body() {
-                        type_analyzer.visit_body(&body);
-                    }
-
-                    let resource_analysis = ResourceIdentityAnalysis::new();
-                    if let Some(flow) = resource_analysis.analyze_instance(instance) {
-                        if !flow.operations.is_empty() {
-                            eprintln!("  resource operations: {}", flow.operations.len());
-                            for op in &flow.operations {
-                                eprintln!(
-                                    "    {:?} at bb={} stmt={}",
-                                    op.kind, op.loc.bb, op.loc.stmt
-                                );
-                            }
-                        }
-                        if !flow.escapes.is_empty() {
-                            eprintln!("  resource escapes: {}", flow.escapes.len());
-                            for esc in &flow.escapes {
-                                eprintln!("    {:?} resource={:?}", esc.kind, esc.resource.origin);
-                            }
-                        }
-                        if !flow.warnings.is_empty() {
-                            for warning in &flow.warnings {
-                                eprintln!("  warning: {:?}", warning);
-                            }
-                        }
-                    }
+                    mono_items.push(instance);
                 }
             } else {
                 eprintln!("- {:?}: {:?}", item.name(), item.kind());
+            }
+        }
+
+        let resource_analysis = ResourceIdentityAnalysis::new();
+        let crate_flow = resource_analysis.analyze_crate(&mono_items);
+
+        for (name, flow) in &crate_flow.flows {
+            if flow.operations.is_empty() && flow.escapes.is_empty() {
+                continue;
+            }
+            eprintln!("--- {name} ---");
+            if !flow.operations.is_empty() {
+                eprintln!("  resource ops: {}", flow.operations.len());
+                for op in &flow.operations {
+                    eprintln!(
+                        "    {:?} at bb={} stmt={:?}",
+                        op.kind, op.loc.block_id, op.loc.inst_id
+                    );
+                }
+            }
+            if !flow.escapes.is_empty() {
+                eprintln!("  escapes: {}", flow.escapes.len());
+                for esc in &flow.escapes {
+                    eprintln!("    {:?} resource={:?}", esc.kind, esc.resource.origin);
+                }
+            }
+            if !flow.warnings.is_empty() {
+                for warning in &flow.warnings {
+                    eprintln!("  warning: {:?}", warning);
+                }
             }
         }
 

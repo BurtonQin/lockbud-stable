@@ -1,25 +1,8 @@
 use rustc_public::mir::{Local, Place, ProjectionElem};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MirLocation {
-    pub bb: usize,
-    pub stmt: usize,
-}
-
-impl MirLocation {
-    pub const TERMINATOR: usize = usize::MAX;
-
-    pub fn statement(bb: usize, stmt: usize) -> Self {
-        Self { bb, stmt }
-    }
-
-    pub fn terminator(bb: usize) -> Self {
-        Self {
-            bb,
-            stmt: Self::TERMINATOR,
-        }
-    }
-}
+// Re-use the canonical MirLocation from the CFG / dataflow infrastructure
+// instead of maintaining a duplicate.
+pub use crate::analysis::extension::MirLocation;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FieldPath(pub Vec<FieldKey>);

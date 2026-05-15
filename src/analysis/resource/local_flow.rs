@@ -358,12 +358,22 @@ impl LocalResourceFlow {
         let mut flow = Self::new();
         let resource = flow.create_local_resource(
             function,
-            MirLocation::statement(bb, stmt),
+            MirLocation::from_statement(bb, stmt),
             "std::sync::Mutex<()>",
             ResourceKind::Mutex,
             AbstractPlace::Local(local),
         );
         (flow, resource)
+    }
+
+    /// Total number of facts tracked (used for fixpoint detection).
+    pub fn state_size(&self) -> usize {
+        self.direct.values().map(|s| s.len()).sum::<usize>()
+            + self.contained.values().map(|s| s.len()).sum::<usize>()
+            + self.guards.values().map(|s| s.len()).sum::<usize>()
+            + self.operations.len()
+            + self.escapes.len()
+            + self.warnings.len()
     }
 
     fn copy_set(&mut self, map: MapKind, dst: AbstractPlace, src: &AbstractPlace) {
@@ -431,7 +441,7 @@ mod tests {
     const RX: Local = 11;
 
     fn loc(stmt: usize) -> MirLocation {
-        MirLocation::statement(0, stmt)
+        MirLocation::from_statement(0, stmt)
     }
 
     fn local(local: Local) -> AbstractPlace {

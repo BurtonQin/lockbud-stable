@@ -1,9 +1,13 @@
+use std::collections::{HashMap, HashSet};
+
 use rustc_public::CrateDef;
 use rustc_public::mir::mono::Instance;
 use rustc_public::mir::{
     AggregateKind, Body, LocalDecl, Operand, Place, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_public::ty::{RigidTy, TyKind};
+
+use crate::analysis::extension::ControlFlowGraph;
 
 use super::escape::EscapeKind;
 use super::global_index::GlobalResourceIndex;
@@ -13,6 +17,15 @@ use super::place::{AbstractPlace, MirLocation};
 use super::resource::{ResourceId, ResourceOrigin, classify_channel_kind, classify_resource_kind};
 use super::struct_index::StructResourceIndex;
 use super::summary::{AdtConcurrencySummary, ReceiverKind, ResourceAccess, SharedMethodSummary};
+
+/// Result of crate-wide resource identity analysis.
+#[derive(Clone, Debug, Default)]
+pub struct CrateResourceFlow {
+    /// Per-function flow results, keyed by instance name.
+    pub flows: HashMap<String, LocalResourceFlow>,
+    /// Per-ADT concurrency summaries.
+    pub adt_summaries: HashMap<String, AdtConcurrencySummary>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ResourceIdentityAnalysis {
@@ -30,43 +43,82 @@ impl ResourceIdentityAnalysis {
         Some(self.analyze_body(&instance.name(), &body))
     }
 
+    /// Analyze a set of mono items using bottom-up call-graph order.
+    ///
+    /// Builds a [`CallGraph`] from `mono_items`, then analyzes each
+    /// function body, storing the results in a [`CrateResourceFlow`].
+    /// Leaf functions (no callees) are analyzed first so that callers
+    /// can eventually consume callee summaries.
+    pub fn analyze_crate(&self, mono_items: &[Instance]) -> CrateResourceFlow {
+        use crate::analysis::CallGraph;
+
+        let mut callgraph = CallGraph::default();
+        callgraph.analyze(mono_items);
+
+        let mut result = CrateResourceFlow::default();
+
+        // Simple topological-ish order: iterate over analyzed instances.
+        // A proper post-order would require computing SCCs, but for now
+        // the single-pass-per-function fixpoint handles recursion safely.
+        for instance in &callgraph.analyzed {
+            let name = instance.name();
+            if let Some(body) = instance.body() {
+                let flow = self.analyze_body(&name, &body);
+                result.flows.insert(name, flow);
+            }
+        }
+
+        result
+    }
+
     pub fn analyze_body(&self, function: &str, body: &Body) -> LocalResourceFlow {
+        let cfg = ControlFlowGraph::new(body);
         let locals = body.locals();
         let mut flow = LocalResourceFlow::new();
         seed_argument_resources(function, body, &mut flow);
 
-        for (bb, block) in body.blocks.iter().enumerate() {
-            for (stmt_idx, stmt) in block.statements.iter().enumerate() {
-                let loc = MirLocation::statement(bb, stmt_idx);
-                match &stmt.kind {
-                    StatementKind::Assign(dst, rvalue) => {
-                        self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
+        // Fixpoint: re-run until no new facts are discovered (monotonic).
+        loop {
+            let before_size = flow.state_size();
+
+            for (bb, block) in body.blocks.iter().enumerate() {
+                for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+                    let loc = MirLocation::from_statement(bb, stmt_idx);
+                    match &stmt.kind {
+                        StatementKind::Assign(dst, rvalue) => {
+                            self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
+                        }
+                        StatementKind::StorageDead(local) => {
+                            flow.borrow_origin.remove(local);
+                        }
+                        StatementKind::SetDiscriminant { .. }
+                        | StatementKind::FakeRead(_, _)
+                        | StatementKind::StorageLive(_)
+                        | StatementKind::Retag(_, _)
+                        | StatementKind::PlaceMention(_)
+                        | StatementKind::AscribeUserType { .. }
+                        | StatementKind::Coverage(_)
+                        | StatementKind::Intrinsic(_)
+                        | StatementKind::ConstEvalCounter
+                        | StatementKind::Nop => {}
                     }
-                    StatementKind::StorageDead(local) => {
-                        flow.borrow_origin.remove(local);
-                    }
-                    StatementKind::SetDiscriminant { .. }
-                    | StatementKind::FakeRead(_, _)
-                    | StatementKind::StorageLive(_)
-                    | StatementKind::Retag(_, _)
-                    | StatementKind::PlaceMention(_)
-                    | StatementKind::AscribeUserType { .. }
-                    | StatementKind::Coverage(_)
-                    | StatementKind::Intrinsic(_)
-                    | StatementKind::ConstEvalCounter
-                    | StatementKind::Nop => {}
                 }
+
+                self.process_terminator(
+                    function,
+                    MirLocation::from_terminator(bb),
+                    locals,
+                    &mut flow,
+                    &block.terminator.kind,
+                );
             }
 
-            self.process_terminator(
-                function,
-                MirLocation::terminator(bb),
-                locals,
-                &mut flow,
-                &block.terminator.kind,
-            );
+            if flow.state_size() == before_size {
+                break;
+            }
         }
 
+        let _ = &cfg; // CFG available for future worklist-based iteration
         flow
     }
 

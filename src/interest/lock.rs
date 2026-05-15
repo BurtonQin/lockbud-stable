@@ -1,3 +1,16 @@
+/// A generic register for Lock-related types
+///
+/// # Examples
+///
+/// ```no_run
+/// User define CustomMutex<T>
+/// Related types: CustomMutexGuard<T, _>
+/// Behavior:
+/// lock: CustomMutex<T> -> Result<CustomMutexGuard<T, _>, _>
+/// util: Result<CustomMutexGuard<T, _>, _> -> CustomMutexGuard<T, _>
+/// unlock: drop(CustomMutexGuard<T, _>)
+///
+/// ```
 use rustc_public::ty::RigidTy::Adt;
 use rustc_public::ty::{AdtDef, Ty, TyKind};
 /// Type of locks

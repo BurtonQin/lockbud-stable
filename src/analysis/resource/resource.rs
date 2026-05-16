@@ -1,35 +1,99 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use rustc_public::mir::Local;
 
 use super::place::{FieldPath, MirLocation};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ResourceId {
+    pub key: ResourceKey,
     pub kind: ResourceKind,
     pub origin: ResourceOrigin,
+    pub confidence: Confidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ResourceKey(pub u32);
+
+impl ResourceKey {
+    pub fn from_parts(kind: &ResourceKind, origin: &ResourceOrigin) -> Self {
+        let mut hasher = DefaultHasher::new();
+        kind.hash(&mut hasher);
+        origin.hash(&mut hasher);
+        let mut key = hasher.finish() as u32;
+        if key == u32::MAX {
+            key -= 1;
+        }
+        Self(key)
+    }
 }
 
 impl ResourceId {
+    pub fn new(kind: ResourceKind, origin: ResourceOrigin, confidence: Confidence) -> Self {
+        let key = ResourceKey::from_parts(&kind, &origin);
+        Self {
+            key,
+            kind,
+            origin,
+            confidence,
+        }
+    }
+
+    pub fn inferred(kind: ResourceKind, origin: ResourceOrigin) -> Self {
+        Self::new(kind, origin, Confidence::Inferred)
+    }
+
+    pub fn heuristic(kind: ResourceKind, origin: ResourceOrigin) -> Self {
+        Self::new(kind, origin, Confidence::Heuristic)
+    }
+
     pub fn unknown(ty: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
+            key: ResourceKey(u32::MAX),
             kind: ResourceKind::Unknown,
             origin: ResourceOrigin::Unknown {
                 ty: ty.into(),
                 reason: reason.into(),
             },
+            confidence: Confidence::Unknown,
         }
     }
 
     pub fn is_unknown(&self) -> bool {
+        matches!(self.kind, ResourceKind::Unknown)
+            || matches!(self.origin, ResourceOrigin::Unknown { .. })
+            || matches!(self.confidence, Confidence::Unknown)
+    }
+
+    pub fn is_synchronization_resource(&self) -> bool {
         matches!(
             self.kind,
-            ResourceKind::Unknown
-                | ResourceKind::Arc
-                | ResourceKind::Rc
-                | ResourceKind::Box
-                | ResourceKind::ClosureEnv
-                | ResourceKind::ThreadHandle
-        ) || matches!(self.origin, ResourceOrigin::Unknown { .. })
+            ResourceKind::Mutex
+                | ResourceKind::RwLock
+                | ResourceKind::Condvar
+                | ResourceKind::Barrier
+                | ResourceKind::Semaphore
+                | ResourceKind::Once
+                | ResourceKind::OnceLock
+                | ResourceKind::LazyLock
+                | ResourceKind::Channel(_)
+                | ResourceKind::Custom(_)
+        )
     }
+
+    pub fn is_atomic_resource(&self) -> bool {
+        matches!(self.kind, ResourceKind::Atomic(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Confidence {
+    Builtin,
+    UserDeclared,
+    Inferred,
+    Heuristic,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -39,20 +103,35 @@ pub enum ResourceKind {
     Atomic(AtomicKind),
     Condvar,
     Barrier,
+    Semaphore,
     Once,
     OnceLock,
     LazyLock,
     Channel(ChannelKind),
-    Sender(ChannelKind),
-    Receiver(ChannelKind),
-    LockGuard,
-    RwLockReadGuard,
-    RwLockWriteGuard,
     Arc,
     Rc,
     Box,
     ClosureEnv,
     ThreadHandle,
+    Custom(CustomResourceKind),
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CustomResourceKind {
+    pub name: String,
+    pub semantic: CustomResourceSemantic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CustomResourceSemantic {
+    MutexLike,
+    RwLockLike,
+    AtomicLike,
+    CondvarLike,
+    SemaphoreLike,
+    ChannelLike,
+    OnceLike,
     Unknown,
 }
 
@@ -104,9 +183,17 @@ pub enum ResourceOrigin {
         local: Local,
         ty: String,
     },
-    ChannelEndpoint {
-        channel: Box<ResourceOrigin>,
-        endpoint: ChannelEndpointKind,
+    Allocation {
+        function: String,
+        loc: MirLocation,
+        allocator: AllocationKind,
+        ty: String,
+    },
+    Channel {
+        function: String,
+        loc: MirLocation,
+        channel_kind: ChannelKind,
+        ty: String,
     },
     Unknown {
         ty: String,
@@ -115,85 +202,10 @@ pub enum ResourceOrigin {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ChannelEndpointKind {
-    Sender,
-    Receiver,
-}
-
-pub fn classify_resource_kind(ty: &str) -> Option<ResourceKind> {
-    if ty.contains("MutexGuard") {
-        Some(ResourceKind::LockGuard)
-    } else if ty.contains("RwLockReadGuard") {
-        Some(ResourceKind::RwLockReadGuard)
-    } else if ty.contains("RwLockWriteGuard") {
-        Some(ResourceKind::RwLockWriteGuard)
-    } else if ty.contains("Mutex") {
-        Some(ResourceKind::Mutex)
-    } else if ty.contains("RwLock") {
-        Some(ResourceKind::RwLock)
-    } else if ty.contains("Atomic") {
-        Some(ResourceKind::Atomic(classify_atomic_kind(ty)))
-    } else if ty.contains("Condvar") {
-        Some(ResourceKind::Condvar)
-    } else if ty.contains("Barrier") {
-        Some(ResourceKind::Barrier)
-    } else if ty.contains("OnceLock") {
-        Some(ResourceKind::OnceLock)
-    } else if ty.contains("LazyLock") {
-        Some(ResourceKind::LazyLock)
-    } else if ty.contains("Once") {
-        Some(ResourceKind::Once)
-    } else if ty.contains("Sender") {
-        Some(ResourceKind::Sender(classify_channel_kind(ty)))
-    } else if ty.contains("Receiver") {
-        Some(ResourceKind::Receiver(classify_channel_kind(ty)))
-    } else {
-        None
-    }
-}
-
-pub fn classify_atomic_kind(ty: &str) -> AtomicKind {
-    if ty.contains("AtomicBool") {
-        AtomicKind::Bool
-    } else if ty.contains("AtomicI8") {
-        AtomicKind::I8
-    } else if ty.contains("AtomicI16") {
-        AtomicKind::I16
-    } else if ty.contains("AtomicI32") {
-        AtomicKind::I32
-    } else if ty.contains("AtomicI64") {
-        AtomicKind::I64
-    } else if ty.contains("AtomicIsize") {
-        AtomicKind::Isize
-    } else if ty.contains("AtomicU8") {
-        AtomicKind::U8
-    } else if ty.contains("AtomicU16") {
-        AtomicKind::U16
-    } else if ty.contains("AtomicU32") {
-        AtomicKind::U32
-    } else if ty.contains("AtomicU64") {
-        AtomicKind::U64
-    } else if ty.contains("AtomicUsize") {
-        AtomicKind::Usize
-    } else if ty.contains("AtomicPtr") {
-        AtomicKind::Ptr
-    } else {
-        AtomicKind::Unknown
-    }
-}
-
-pub fn classify_channel_kind(name: &str) -> ChannelKind {
-    if name.contains("sync::mpsc") || name.contains("std_mpsc") {
-        ChannelKind::StdMpsc
-    } else if name.contains("sync_channel") {
-        ChannelKind::StdSyncMpsc
-    } else if name.contains("crossbeam") {
-        ChannelKind::Crossbeam
-    } else if name.contains("tokio") && name.contains("mpsc") {
-        ChannelKind::TokioMpsc
-    } else if name.contains("flume") {
-        ChannelKind::Flume
-    } else {
-        ChannelKind::Unknown
-    }
+pub enum AllocationKind {
+    ArcNew,
+    RcNew,
+    BoxNew,
+    LocalAggregate,
+    Unknown,
 }

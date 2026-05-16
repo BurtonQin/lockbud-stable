@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rustc_public::CrateDef;
 use rustc_public::mir::mono::Instance;
@@ -9,12 +9,13 @@ use rustc_public::ty::{RigidTy, TyKind};
 
 use crate::analysis::extension::ControlFlowGraph;
 
+use super::classifier::{classify_channel_kind, classify_resource_kind_by_name};
 use super::escape::EscapeKind;
 use super::global_index::GlobalResourceIndex;
 use super::local_flow::{LocalResourceFlow, kind_from_constructor_name};
 use super::operation::ResourceOperationKind;
 use super::place::{AbstractPlace, MirLocation};
-use super::resource::{ResourceId, ResourceOrigin, classify_channel_kind, classify_resource_kind};
+use super::resource::{Confidence, ResourceId, ResourceOrigin};
 use super::struct_index::StructResourceIndex;
 use super::summary::{AdtConcurrencySummary, ReceiverKind, ResourceAccess, SharedMethodSummary};
 
@@ -84,6 +85,7 @@ impl ResourceIdentityAnalysis {
             for (bb, block) in body.blocks.iter().enumerate() {
                 for (stmt_idx, stmt) in block.statements.iter().enumerate() {
                     let loc = MirLocation::from_statement(bb, stmt_idx);
+                    flow.set_current_span(stmt.span.diagnostic());
                     match &stmt.kind {
                         StatementKind::Assign(dst, rvalue) => {
                             self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
@@ -104,6 +106,7 @@ impl ResourceIdentityAnalysis {
                     }
                 }
 
+                flow.set_current_span(block.terminator.span.diagnostic());
                 self.process_terminator(
                     function,
                     MirLocation::from_terminator(bb),
@@ -266,14 +269,15 @@ impl ResourceIdentityAnalysis {
 
         if let Ok(ty) = dst.ty(locals) {
             let ty_string = format!("{ty:?}");
-            if let Some(kind) = classify_resource_kind(&ty_string) {
-                let resource = ResourceId {
+            if let Some(kind) = classify_resource_kind_by_name(&ty_string) {
+                let resource = ResourceId::new(
                     kind,
-                    origin: ResourceOrigin::Unknown {
+                    ResourceOrigin::Unknown {
                         ty: ty_string,
                         reason: "resource-like assignment without constructor summary".to_string(),
                     },
-                };
+                    Confidence::Heuristic,
+                );
                 flow.insert_contained(AbstractPlace::from_mir_place(dst), resource);
             }
         }
@@ -298,6 +302,7 @@ impl ResourceIdentityAnalysis {
                 let callee = callee_name(func, locals).unwrap_or_else(|| "<unknown>".to_string());
                 let arg_places: Vec<_> = args.iter().filter_map(operand_place).collect();
                 let dest = AbstractPlace::from_mir_place(destination);
+                flow.record_method_call(loc, callee.clone(), arg_places.first().cloned());
                 self.apply_call_summary(
                     function,
                     loc,
@@ -312,11 +317,7 @@ impl ResourceIdentityAnalysis {
             TerminatorKind::Return => {
                 let ret = AbstractPlace::Local(rustc_public::mir::RETURN_LOCAL);
                 for resource in flow.resources_of(&ret) {
-                    flow.escapes.push(super::escape::ResourceEscape {
-                        loc,
-                        resource,
-                        kind: EscapeKind::Returned,
-                    });
+                    flow.record_escape(loc, resource, EscapeKind::Returned);
                 }
             }
             TerminatorKind::Drop { place, .. } => {
@@ -378,8 +379,29 @@ impl ResourceIdentityAnalysis {
             return;
         }
 
+        if is_deref(callee) {
+            if let Some(src) = arg_places.first()
+                && let Some(ty) = dest_ty_string(&dest, locals)
+                && let Some(kind) = classify_contained_resource_kind_by_name(&ty)
+            {
+                let receiver = flow.resolve_place(src);
+                let resource =
+                    self.resource_for_receiver(function, loc, locals, &receiver, ty, kind);
+                flow.insert_contained(dest, resource);
+            }
+            return;
+        }
+
         if let Some(kind) = lock_operation_kind(callee) {
             if let Some(receiver) = arg_places.first() {
+                let resolved = flow.resolve_place(receiver);
+                if flow.resources_of(&resolved).is_empty() {
+                    if let Some(resource) =
+                        self.infer_receiver_resource(function, loc, locals, &args[0], &resolved)
+                    {
+                        flow.insert_contained(resolved, resource);
+                    }
+                }
                 flow.lock_operation(loc, kind, receiver.clone(), dest);
             }
             return;
@@ -415,7 +437,7 @@ impl ResourceIdentityAnalysis {
             flow.unknown_call(loc, callee, arg_places);
         }
         if let Some(ty) = dest_ty_string(&dest, locals) {
-            if classify_resource_kind(&ty).is_some() {
+            if classify_resource_kind_by_name(&ty).is_some() {
                 flow.insert_direct(
                     dest,
                     ResourceId::unknown(ty, format!("unknown return from {callee}")),
@@ -424,22 +446,70 @@ impl ResourceIdentityAnalysis {
         }
         let _ = args;
     }
+
+    fn infer_receiver_resource(
+        &self,
+        function: &str,
+        loc: MirLocation,
+        locals: &[LocalDecl],
+        arg: &Operand,
+        receiver: &AbstractPlace,
+    ) -> Option<ResourceId> {
+        let ty = operand_ty_string(arg, locals)?;
+        let kind = classify_contained_resource_kind_by_name(&ty)?;
+        Some(self.resource_for_receiver(function, loc, locals, receiver, ty, kind))
+    }
+
+    fn resource_for_receiver(
+        &self,
+        function: &str,
+        loc: MirLocation,
+        locals: &[LocalDecl],
+        receiver: &AbstractPlace,
+        ty: String,
+        kind: super::resource::ResourceKind,
+    ) -> ResourceId {
+        if let Some(field_path) = receiver.field_path_from_self(1) {
+            if let Some(adt_path) = self_arg_adt_path(locals) {
+                return ResourceId::new(
+                    kind,
+                    ResourceOrigin::StructField {
+                        adt_path,
+                        field_path,
+                        field_ty: ty,
+                    },
+                    Confidence::Inferred,
+                );
+            }
+        }
+
+        ResourceId::new(
+            kind,
+            ResourceOrigin::Local {
+                function: function.to_string(),
+                loc,
+                ty,
+            },
+            Confidence::Inferred,
+        )
+    }
 }
 
 fn seed_argument_resources(function: &str, body: &Body, flow: &mut LocalResourceFlow) {
     for (local, decl) in body.local_decls().take(body.arg_locals().len() + 1).skip(1) {
         let ty = format!("{:?}", decl.ty);
-        if let Some(kind) = classify_resource_kind(&ty) {
+        if let Some(kind) = classify_resource_kind_by_name(&ty) {
             flow.insert_contained(
                 AbstractPlace::Local(local),
-                ResourceId {
+                ResourceId::new(
                     kind,
-                    origin: ResourceOrigin::Argument {
+                    ResourceOrigin::Argument {
                         function: function.to_string(),
                         local,
                         ty,
                     },
-                },
+                    Confidence::Heuristic,
+                ),
             );
         }
     }
@@ -470,6 +540,10 @@ fn dest_ty_string(dest: &AbstractPlace, locals: &[LocalDecl]) -> Option<String> 
     }
 }
 
+fn operand_ty_string(operand: &Operand, locals: &[LocalDecl]) -> Option<String> {
+    Some(format!("{:?}", operand.ty(locals).ok()?))
+}
+
 fn is_resource_wrapper_new(name: &str) -> bool {
     (name.contains("Arc") || name.contains("Rc") || name.contains("Box")) && name.contains("new")
 }
@@ -482,18 +556,56 @@ fn is_unwrap_or_expect(name: &str) -> bool {
     name.contains("unwrap") || name.contains("expect")
 }
 
+fn is_deref(name: &str) -> bool {
+    name.rsplit("::").next() == Some("deref")
+}
+
+fn classify_contained_resource_kind_by_name(ty: &str) -> Option<super::resource::ResourceKind> {
+    classify_resource_kind_by_name(ty).or_else(|| {
+        if ty.contains("RwLock") {
+            Some(super::resource::ResourceKind::RwLock)
+        } else if ty.contains("Mutex") {
+            Some(super::resource::ResourceKind::Mutex)
+        } else if ty.contains("Atomic") {
+            Some(super::resource::ResourceKind::Atomic(
+                super::classifier::classify_atomic_kind(ty),
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+fn self_arg_adt_path(locals: &[LocalDecl]) -> Option<String> {
+    let ty = format!("{:?}", locals.get(1)?.ty);
+    type_head_name(&ty).map(ToString::to_string)
+}
+
+fn type_head_name(ty: &str) -> Option<&str> {
+    ty.split_once("name: \"")
+        .and_then(|(_, after_name)| after_name.split_once('"').map(|(name, _)| name))
+}
+
 fn lock_operation_kind(name: &str) -> Option<ResourceOperationKind> {
-    if name.contains("try_lock") || name.contains("try_read") || name.contains("try_write") {
+    if is_method(name, "try_lock") {
         Some(ResourceOperationKind::TryLock)
-    } else if name.contains("Mutex") && name.contains("lock") {
+    } else if is_method(name, "lock") && name.contains("Mutex") {
         Some(ResourceOperationKind::Lock)
-    } else if name.contains("RwLock") && name.contains("read") {
+    } else if is_method(name, "try_read") {
+        Some(ResourceOperationKind::TryLock)
+    } else if is_method(name, "try_write") {
+        Some(ResourceOperationKind::TryLock)
+    } else if is_method(name, "read") && name.contains("RwLock") {
         Some(ResourceOperationKind::RwRead)
-    } else if name.contains("RwLock") && name.contains("write") {
+    } else if is_method(name, "write") && name.contains("RwLock") {
         Some(ResourceOperationKind::RwWrite)
     } else {
         None
     }
+}
+
+fn is_method(name: &str, method: &str) -> bool {
+    name.rsplit("::").next() == Some(method)
 }
 
 fn atomic_operation_kind(name: &str) -> Option<ResourceOperationKind> {

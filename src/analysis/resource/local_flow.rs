@@ -2,14 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use rustc_public::mir::Local;
 
+use super::classifier::classify_atomic_kind;
 use super::escape::{EscapeKind, ResourceEscape};
-use super::operation::{ResourceOperation, ResourceOperationKind, ResourceSet};
+use super::operation::{ResourceMethodCall, ResourceOperation, ResourceOperationKind, ResourceSet};
 use super::place::{AbstractPlace, MirLocation};
 use super::query::{ResourceAliasKind, compare_resource_sets};
-use super::resource::{
-    ChannelEndpointKind, ChannelKind, ResourceId, ResourceKind, ResourceOrigin,
-    classify_atomic_kind,
-};
+use super::resource::{ChannelKind, Confidence, ResourceId, ResourceKind, ResourceOrigin};
 use super::summary;
 use super::warning::ResourceWarning;
 
@@ -19,7 +17,9 @@ pub struct LocalResourceFlow {
     pub contained: HashMap<AbstractPlace, ResourceSet>,
     pub guards: HashMap<AbstractPlace, ResourceSet>,
     pub borrow_origin: HashMap<Local, AbstractPlace>,
+    pub current_span: Option<String>,
     pub operations: Vec<ResourceOperation>,
+    pub method_calls: Vec<ResourceMethodCall>,
     pub escapes: Vec<ResourceEscape>,
     pub warnings: Vec<ResourceWarning>,
 }
@@ -27,6 +27,10 @@ pub struct LocalResourceFlow {
 impl LocalResourceFlow {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_current_span(&mut self, span: impl Into<String>) {
+        self.current_span = Some(span.into());
     }
 
     pub fn insert_direct(&mut self, place: AbstractPlace, resource: ResourceId) {
@@ -50,14 +54,15 @@ impl LocalResourceFlow {
         dest: AbstractPlace,
     ) -> ResourceId {
         let ty = ty.into();
-        let resource = ResourceId {
+        let resource = ResourceId::new(
             kind,
-            origin: ResourceOrigin::Local {
+            ResourceOrigin::Local {
                 function: function.into(),
                 loc,
                 ty,
             },
-        };
+            Confidence::Inferred,
+        );
         self.insert_direct(dest, resource.clone());
         resource
     }
@@ -128,11 +133,7 @@ impl LocalResourceFlow {
         self.aggregate_fields(dst, captures);
         for capture in captures {
             for resource in self.resources_of(capture) {
-                self.escapes.push(ResourceEscape {
-                    loc,
-                    resource,
-                    kind: EscapeKind::CapturedByClosure,
-                });
+                self.record_escape(loc, resource, EscapeKind::CapturedByClosure);
             }
         }
     }
@@ -151,11 +152,7 @@ impl LocalResourceFlow {
         self.copy_set(MapKind::Direct, field_place.clone(), src);
         self.copy_set(MapKind::Contained, field_place, src);
         for resource in self.resources_of(src) {
-            self.escapes.push(ResourceEscape {
-                loc,
-                resource,
-                kind: EscapeKind::StoredInStructField,
-            });
+            self.record_escape(loc, resource, EscapeKind::StoredInStructField);
         }
     }
 
@@ -181,12 +178,45 @@ impl LocalResourceFlow {
         receiver: AbstractPlace,
         resources: ResourceSet,
     ) {
-        self.operations.push(ResourceOperation {
+        let operation = ResourceOperation {
             loc,
+            span: self.current_span.clone(),
             kind,
             receiver,
             resources,
-        });
+        };
+        if !self.operations.contains(&operation) {
+            self.operations.push(operation);
+        }
+    }
+
+    pub fn record_method_call(
+        &mut self,
+        loc: MirLocation,
+        callee: impl Into<String>,
+        receiver: Option<AbstractPlace>,
+    ) {
+        let call = ResourceMethodCall {
+            loc,
+            span: self.current_span.clone(),
+            callee: callee.into(),
+            receiver,
+        };
+        if !self.method_calls.contains(&call) {
+            self.method_calls.push(call);
+        }
+    }
+
+    pub fn record_escape(&mut self, loc: MirLocation, resource: ResourceId, kind: EscapeKind) {
+        let escape = ResourceEscape {
+            loc,
+            span: self.current_span.clone(),
+            resource,
+            kind,
+        };
+        if !self.escapes.contains(&escape) {
+            self.escapes.push(escape);
+        }
     }
 
     pub fn lock_operation(
@@ -223,30 +253,18 @@ impl LocalResourceFlow {
         dest: AbstractPlace,
         channel_kind: ChannelKind,
     ) -> ResourceId {
-        let channel = ResourceId {
-            kind: ResourceKind::Channel(channel_kind.clone()),
-            origin: ResourceOrigin::Local {
+        let channel = ResourceId::new(
+            ResourceKind::Channel(channel_kind.clone()),
+            ResourceOrigin::Channel {
                 function: function.into(),
                 loc,
+                channel_kind,
                 ty: "channel".to_string(),
             },
-        };
-        let sender = ResourceId {
-            kind: ResourceKind::Sender(channel_kind.clone()),
-            origin: ResourceOrigin::ChannelEndpoint {
-                channel: Box::new(channel.origin.clone()),
-                endpoint: ChannelEndpointKind::Sender,
-            },
-        };
-        let receiver = ResourceId {
-            kind: ResourceKind::Receiver(channel_kind),
-            origin: ResourceOrigin::ChannelEndpoint {
-                channel: Box::new(channel.origin.clone()),
-                endpoint: ChannelEndpointKind::Receiver,
-            },
-        };
-        self.insert_direct(AbstractPlace::field(dest.clone(), 0), sender);
-        self.insert_direct(AbstractPlace::field(dest, 1), receiver);
+            Confidence::Inferred,
+        );
+        self.insert_contained(AbstractPlace::field(dest.clone(), 0), channel.clone());
+        self.insert_contained(AbstractPlace::field(dest, 1), channel.clone());
         self.record_operation(
             loc,
             ResourceOperationKind::ChannelCreate,
@@ -264,11 +282,7 @@ impl LocalResourceFlow {
                 .cloned()
                 .chain(self.resources_of(&AbstractPlace::field(closure.clone(), field_idx)))
                 .for_each(|resource| {
-                    self.escapes.push(ResourceEscape {
-                        loc,
-                        resource,
-                        kind: EscapeKind::SentToThread,
-                    });
+                    self.record_escape(loc, resource, EscapeKind::SentToThread);
                 });
         }
         self.record_operation(loc, ResourceOperationKind::ThreadSpawn, closure, resources);
@@ -283,18 +297,17 @@ impl LocalResourceFlow {
         let callee = callee.into();
         for arg in args {
             for resource in self.resources_of(arg) {
-                self.escapes.push(ResourceEscape {
-                    loc,
-                    resource,
-                    kind: EscapeKind::PassedToUnknownCall,
-                });
+                self.record_escape(loc, resource, EscapeKind::PassedToUnknownCall);
             }
         }
-        self.warnings.push(ResourceWarning::UnknownCall {
+        let warning = ResourceWarning::UnknownCall {
             loc,
             callee,
             reason: "no resource summary for callee".to_string(),
-        });
+        };
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
     }
 
     pub fn group_lock_operations(&self) -> HashMap<ResourceId, Vec<ResourceOperation>> {
@@ -372,6 +385,7 @@ impl LocalResourceFlow {
             + self.contained.values().map(|s| s.len()).sum::<usize>()
             + self.guards.values().map(|s| s.len()).sum::<usize>()
             + self.operations.len()
+            + self.method_calls.len()
             + self.escapes.len()
             + self.warnings.len()
     }
@@ -449,14 +463,15 @@ mod tests {
     }
 
     fn struct_resource(adt: &str, field: usize, ty: &str, kind: ResourceKind) -> ResourceId {
-        ResourceId {
+        ResourceId::new(
             kind,
-            origin: ResourceOrigin::StructField {
+            ResourceOrigin::StructField {
                 adt_path: adt.to_string(),
                 field_path: FieldPath::single(field),
                 field_ty: ty.to_string(),
             },
-        }
+            Confidence::Heuristic,
+        )
     }
 
     #[test]
@@ -536,13 +551,14 @@ mod tests {
 
     #[test]
     fn static_mutex_is_same_across_functions() {
-        let resource = ResourceId {
-            kind: ResourceKind::Mutex,
-            origin: ResourceOrigin::Static {
+        let resource = ResourceId::new(
+            ResourceKind::Mutex,
+            ResourceOrigin::Static {
                 def_path: "crate::LOCK".to_string(),
                 ty: "std::sync::Mutex<()>".to_string(),
             },
-        };
+            Confidence::Heuristic,
+        );
         let mut a = LocalResourceFlow::new();
         let mut b = LocalResourceFlow::new();
         a.insert_direct(local(M), resource.clone());
@@ -583,22 +599,8 @@ mod tests {
 
         let tx2_resources = flow.resources_of(&local(12));
         let rx_resources = flow.resources_of(&local(RX));
-        assert!(tx2_resources.iter().any(|resource| matches!(
-            resource.origin,
-            ResourceOrigin::ChannelEndpoint {
-                channel: ref endpoint_channel,
-                endpoint: ChannelEndpointKind::Sender,
-            } if **endpoint_channel == channel.origin
-        )));
-        assert!(rx_resources.iter().any(|resource| {
-            matches!(
-                resource.origin,
-                ResourceOrigin::ChannelEndpoint {
-                    endpoint: ChannelEndpointKind::Receiver,
-                    ..
-                }
-            )
-        }));
+        assert_eq!(tx2_resources, HashSet::from([channel.clone()]));
+        assert_eq!(rx_resources, HashSet::from([channel.clone()]));
 
         flow.record_operation(
             loc(1),
@@ -638,14 +640,15 @@ mod tests {
 
     #[test]
     fn unknown_resource_may_alias_known_resource() {
-        let known = ResourceId {
-            kind: ResourceKind::Mutex,
-            origin: ResourceOrigin::Local {
+        let known = ResourceId::new(
+            ResourceKind::Mutex,
+            ResourceOrigin::Local {
                 function: "f".to_string(),
                 loc: loc(0),
                 ty: "Mutex<()>".to_string(),
             },
-        };
+            Confidence::Inferred,
+        );
         let unknown = ResourceId::unknown("Mutex<()>", "external call");
         assert_eq!(
             compare_resource_sets(&HashSet::from([known]), &HashSet::from([unknown])),

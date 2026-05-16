@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
+use super::classifier::classify_resource_kind_by_name;
 use super::place::FieldPath;
-use super::resource::{ResourceId, ResourceOrigin, classify_resource_kind};
+use super::resource::{Confidence, ResourceId, ResourceOrigin};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldResource {
@@ -29,15 +30,16 @@ impl StructResourceIndex {
     ) -> Option<ResourceId> {
         let adt_path = adt_path.into();
         let field_ty = field_ty.into();
-        let kind = classify_resource_kind(&field_ty)?;
-        let resource = ResourceId {
+        let kind = classify_resource_kind_by_name(&field_ty)?;
+        let resource = ResourceId::new(
             kind,
-            origin: ResourceOrigin::StructField {
+            ResourceOrigin::StructField {
                 adt_path: adt_path.clone(),
                 field_path: field_path.clone(),
                 field_ty: field_ty.clone(),
             },
-        };
+            Confidence::Heuristic,
+        );
         let field = FieldResource {
             adt_path: adt_path.clone(),
             field_path: field_path.clone(),

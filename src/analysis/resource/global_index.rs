@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use super::resource::{ResourceId, ResourceKind, ResourceOrigin, classify_resource_kind};
+use super::classifier::classify_resource_kind_by_name;
+use super::resource::{Confidence, ResourceId, ResourceKind, ResourceOrigin};
 
 #[derive(Clone, Debug, Default)]
 pub struct GlobalResourceIndex {
@@ -19,14 +20,15 @@ impl GlobalResourceIndex {
     ) -> Option<ResourceId> {
         let def_path = def_path.into();
         let ty = ty.into();
-        let kind = classify_resource_kind(&ty)?;
-        let resource = ResourceId {
+        let kind = classify_resource_kind_by_name(&ty)?;
+        let resource = ResourceId::new(
             kind,
-            origin: ResourceOrigin::Static {
+            ResourceOrigin::Static {
                 def_path: def_path.clone(),
                 ty,
             },
-        };
+            Confidence::Heuristic,
+        );
         self.statics.insert(def_path, resource.clone());
         Some(resource)
     }
@@ -36,12 +38,14 @@ impl GlobalResourceIndex {
     }
 
     pub fn get_or_unknown_static(&self, def_path: &str, ty: &str) -> ResourceId {
-        self.get(def_path).cloned().unwrap_or_else(|| ResourceId {
-            kind: classify_resource_kind(ty).unwrap_or(ResourceKind::Unknown),
-            origin: ResourceOrigin::Static {
-                def_path: def_path.to_string(),
-                ty: ty.to_string(),
-            },
+        self.get(def_path).cloned().unwrap_or_else(|| {
+            ResourceId::heuristic(
+                classify_resource_kind_by_name(ty).unwrap_or(ResourceKind::Unknown),
+                ResourceOrigin::Static {
+                    def_path: def_path.to_string(),
+                    ty: ty.to_string(),
+                },
+            )
         })
     }
 }

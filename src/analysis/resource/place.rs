@@ -94,7 +94,14 @@ impl AbstractPlace {
             AbstractPlace::Field { base, path } if **base == AbstractPlace::Local(self_local) => {
                 Some(path.clone())
             }
+            AbstractPlace::Field { base, path } => {
+                let base_path = base.field_path_from_self(self_local)?;
+                let mut combined = base_path;
+                combined.0.extend(path.0.iter().cloned());
+                Some(combined)
+            }
             AbstractPlace::Deref(inner) => inner.field_path_from_self(self_local),
+            AbstractPlace::Local(local) if *local == self_local => Some(FieldPath::empty()),
             _ => None,
         }
     }

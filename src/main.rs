@@ -199,7 +199,7 @@ fn format_resource(resource: &ResourceId) -> String {
         "#{:?}:{}:{}",
         resource.key.0,
         resource_report_type(resource, None),
-        format_origin(&resource.origin)
+        format_origin(&resource.origin())
     )
 }
 
@@ -285,7 +285,7 @@ fn emit_inter_method_struct_findings(flow: &CrateResourceFlow) {
                         json_escape(&method_call_span(call)),
                         json_escape(caller),
                         json_escape(&call.callee),
-                        json_escape(&format_origin(&resource.origin)),
+                        json_escape(&format_origin(&resource.origin())),
                     );
                 }
             }
@@ -366,8 +366,8 @@ fn emit_lock_order_cycle_findings(flow: &CrateResourceFlow) {
                         json_escape(&operation_span(&edge.from_op)),
                         json_escape(&resource_report_type(&edge.to, Some(&edge.to_op.kind))),
                         json_escape(&operation_span(&edge.to_op)),
-                        json_escape(&format_origin(&edge.from.origin)),
-                        json_escape(&format_origin(&edge.to.origin)),
+                        json_escape(&format_origin(&edge.from.origin())),
+                        json_escape(&format_origin(&edge.to.origin())),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -401,7 +401,7 @@ fn emit_channel_findings(flow: &CrateResourceFlow) {
             for channel in operation
                 .resources
                 .iter()
-                .filter(|resource| matches!(resource.kind, ResourceKind::Channel(_)))
+                .filter(|resource| matches!(resource.kind(), ResourceKind::Channel(_)))
             {
                 channel_ops
                     .entry(channel.clone())
@@ -446,7 +446,7 @@ fn emit_channel_orphan_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpE
             }
             eprintln!(
                 "lockbud-resource: finding={{\"ChannelRecvWithoutSend\":{{\"bug_kind\":\"ChannelRecvWithoutSend\",\"possibility\":\"Definitely\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"recv_span\":\"{}\",\"recv_function\":\"{}\",\"blocking_operation\":\"Recv\"}},\"explanation\":\"A blocking receive is executed on a channel for which this crate contains no matching send operation; if a sender endpoint remains alive, the receive can wait forever\"}}}}",
-                json_escape(&format_origin(&channel.origin)),
+                json_escape(&format_origin(&channel.origin())),
                 json_escape(&resource_report_type(channel, Some(&recv.operation.kind))),
                 json_escape(&operation_span(&recv.operation)),
                 json_escape(&recv.function),
@@ -459,7 +459,7 @@ fn emit_sync_channel_order_findings(channel_ops: &HashMap<ResourceId, Vec<Channe
     let mut emitted = HashSet::new();
     for (channel, operations) in channel_ops {
         if !matches!(
-            channel.kind,
+            channel.kind(),
             ResourceKind::Channel(ChannelKind::StdSyncMpsc)
         ) {
             continue;
@@ -483,7 +483,7 @@ fn emit_sync_channel_order_findings(channel_ops: &HashMap<ResourceId, Vec<Channe
                     }
                     eprintln!(
                         "lockbud-resource: finding={{\"SyncChannelSendBeforeRecv\":{{\"bug_kind\":\"SyncChannelSendBeforeRecv\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"send_span\":\"{}\",\"send_function\":\"{}\",\"blocking_operation\":\"Send\",\"known_prior_recv\":false}},\"explanation\":\"A send on a synchronous channel appears before any receive on the same channel. This is definitely blocking for zero-capacity sync_channel(0), and may block for bounded channels when the buffer is full\"}}}}",
-                        json_escape(&format_origin(&channel.origin)),
+                        json_escape(&format_origin(&channel.origin())),
                         json_escape(&resource_report_type(
                             channel,
                             Some(&evidence.operation.kind)
@@ -519,7 +519,7 @@ fn emit_channel_lock_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpEvi
                         "lockbud-resource: finding={{\"LockHeldAcrossChannelWait\":{{\"bug_kind\":\"LockHeldAcrossChannelWait\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"lock_type\":\"{}\",\"lock_span\":\"{}\",\"channel\":\"{}\",\"channel_type\":\"{}\",\"wait_kind\":\"{:?}\",\"wait_span\":\"{}\",\"function\":\"{}\"}},\"explanation\":\"A blocking channel operation is reached while a lock guard is still live. If the matching sender or receiver needs the same lock, the program can deadlock\"}}}}",
                         json_escape(&resource_report_type(lock, Some(&lock_op.kind))),
                         json_escape(&operation_span(lock_op)),
-                        json_escape(&format_origin(&channel.origin)),
+                        json_escape(&format_origin(&channel.origin())),
                         json_escape(&resource_report_type(channel, Some(&wait.operation.kind))),
                         wait.operation.kind,
                         json_escape(&operation_span(&wait.operation)),
@@ -545,7 +545,7 @@ fn emit_channel_lock_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpEvi
                     let peer_lock = peer.held_locks.get(lock).unwrap_or(lock_op);
                     eprintln!(
                         "lockbud-resource: finding={{\"ChannelLockCycle\":{{\"bug_kind\":\"ChannelLockCycle\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"lock_type\":\"{}\",\"first_wait\":{{\"function\":\"{}\",\"kind\":\"{:?}\",\"span\":\"{}\",\"held_lock_span\":\"{}\"}},\"peer_wait\":{{\"function\":\"{}\",\"kind\":\"{:?}\",\"span\":\"{}\",\"held_lock_span\":\"{}\"}}}},\"explanation\":\"Both sides of a channel dependency can be reached while holding the same lock. If either side waits for the other, the lock prevents progress\"}}}}",
-                        json_escape(&format_origin(&channel.origin)),
+                        json_escape(&format_origin(&channel.origin())),
                         json_escape(&resource_report_type(channel, Some(&wait.operation.kind))),
                         json_escape(&resource_report_type(lock, Some(&lock_op.kind))),
                         json_escape(&wait.function),
@@ -703,7 +703,7 @@ fn lock_operations(operations: &[ResourceOperation]) -> impl Iterator<Item = &Re
 }
 
 fn is_struct_field_resource(resource: &ResourceId) -> bool {
-    matches!(resource.origin, ResourceOrigin::StructField { .. })
+    matches!(resource.origin(), ResourceOrigin::StructField { .. })
 }
 
 fn method_call_span(call: &ResourceMethodCall) -> String {
@@ -718,7 +718,7 @@ fn is_self_receiver(call: &ResourceMethodCall) -> bool {
 }
 
 fn resource_adt(resource: &ResourceId) -> Option<String> {
-    match &resource.origin {
+    match &resource.origin() {
         ResourceOrigin::StructField { adt_path, .. } => Some(adt_path.clone()),
         _ => None,
     }
@@ -733,7 +733,7 @@ fn is_double_lock_pair(
     first: &ResourceOperationKind,
     second: &ResourceOperationKind,
 ) -> bool {
-    match resource.kind {
+    match resource.kind() {
         ResourceKind::Mutex => true,
         ResourceKind::RwLock => !matches!(
             (first, second),
@@ -758,13 +758,14 @@ fn resource_report_type(
     resource: &ResourceId,
     operation: Option<&ResourceOperationKind>,
 ) -> String {
-    let ty = resource_origin_type(&resource.origin);
+    let origin = resource.origin();
+    let ty = resource_origin_type(&origin);
     let inner = ty
         .and_then(protected_data_type)
         .unwrap_or_else(|| "unknown".to_string());
     let family = ty.map(lock_family).unwrap_or("Resource");
 
-    match (&resource.kind, operation) {
+    match (&resource.kind(), operation) {
         (ResourceKind::Mutex, _) => format!("{family}Mutex({inner})"),
         (ResourceKind::RwLock, Some(ResourceOperationKind::RwRead)) => {
             format!("{family}Read({inner})")
@@ -775,7 +776,7 @@ fn resource_report_type(
         (ResourceKind::RwLock, _) => format!("{family}RwLock({inner})"),
         (ResourceKind::Atomic(kind), _) => format_atomic_type(kind, ty, &inner),
         (ResourceKind::Channel(kind), _) => format!("{kind:?}Channel"),
-        _ => format!("{:?}", resource.kind),
+        _ => format!("{:?}", resource.kind()),
     }
 }
 

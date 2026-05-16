@@ -610,7 +610,7 @@ mod tests {
         );
         flow.record_operation(loc(2), ResourceOperationKind::Recv, local(RX), rx_resources);
         let grouped = flow.group_channel_operations();
-        assert_eq!(grouped.get(&channel.origin).unwrap().len(), 3);
+        assert_eq!(grouped.get(&channel.origin()).unwrap().len(), 3);
     }
 
     #[test]

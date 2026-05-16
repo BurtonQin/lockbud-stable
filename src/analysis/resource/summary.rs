@@ -160,11 +160,11 @@ pub fn group_by_resource(
 }
 
 pub fn channel_origin(resource: &ResourceId) -> Option<ResourceOrigin> {
-    match &resource.origin {
+    match &resource.origin() {
         ResourceOrigin::Channel { .. }
-            if matches!(resource.kind, super::resource::ResourceKind::Channel(_)) =>
+            if matches!(resource.kind(), super::resource::ResourceKind::Channel(_)) =>
         {
-            Some(resource.origin.clone())
+            Some(resource.origin().clone())
         }
         _ => None,
     }

@@ -135,7 +135,7 @@ impl ResourceIdentityAnalysis {
         for op in &flow.operations {
             for resource in &op.resources {
                 if matches!(
-                    &resource.origin,
+                    &resource.origin(),
                     ResourceOrigin::StructField {
                         adt_path: resource_adt,
                         ..

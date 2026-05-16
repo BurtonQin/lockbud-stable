@@ -42,8 +42,10 @@ impl CallGraph {
             .filter(|i| !self.analyzed.contains(i))
             .copied()
             .collect();
+        eprintln!("worklist.len: {}", worklist.len());
 
         while let Some(caller) = worklist.pop() {
+            eprintln!("caller: {:?}", caller.def.def_id().trimmed_name());
             if self.analyzed.contains(&caller) {
                 continue;
             }

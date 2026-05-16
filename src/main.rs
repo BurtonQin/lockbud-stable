@@ -5,6 +5,7 @@ extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_public;
+extern crate rustc_trait_selection;
 
 mod analysis;
 
@@ -18,33 +19,172 @@ use analysis::resource::operation::{ResourceMethodCall, ResourceOperation, Resou
 use analysis::resource::resource::{
     AtomicKind, ChannelKind, ResourceId, ResourceKind, ResourceOrigin,
 };
+use rustc_middle::ty::TyCtxt;
 use rustc_public::mir::mono::Instance;
-use rustc_public::{CompilerError, run};
+use rustc_public::{CompilerError, Crate, CrateDef, run, run_with_tcx};
+
+use rustc_hir::ItemKind;
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::{self, AdtDef, GenericArgs, ParamEnv, Ty};
+// use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+use rustc_middle::ty::TypingMode;
+use rustc_trait_selection::infer::TyCtxtInferExt;
+use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+use rustc_trait_selection::traits::{Obligation, ObligationCause};
 
 fn main() -> ExitCode {
     let rustc_args: Vec<String> = env::args().collect();
-    match run!(&rustc_args, run_resource_plugin) {
+    match run_with_tcx!(&rustc_args, run_ctx_demo) {
         Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+    // match run!(&rustc_args, run_resource_plugin) {
+    //     Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
+    //     Err(_) => ExitCode::FAILURE,
+    // }
+    // match run!(&rustc_args, run_demo) {
+    //     Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
+    //     Err(_) => ExitCode::FAILURE,
+    // }
 }
+
+pub fn ty_is_sync<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, param_env: ParamEnv<'tcx>) -> bool {
+    let Some(sync_def_id) = tcx.lang_items().sync_trait() else {
+        return false;
+    };
+
+    let trait_ref = ty::TraitRef::new(
+        tcx,
+        sync_def_id,
+        [<rustc_middle::ty::Ty<'tcx> as Into<Ty>>::into(ty)],
+    );
+
+    let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, trait_ref);
+
+    let infcx = tcx.infer_ctxt().build(TypingMode::PostAnalysis);
+
+    infcx.predicate_must_hold_modulo_regions(&obligation)
+}
+
+// pub fn adt_identity_ty_is_sync<'tcx>(tcx: TyCtxt<'tcx>, adt: AdtDef<'tcx>) -> bool {
+//     let args = GenericArgs::identity_for_item(tcx, adt.did());
+//     let ty = Ty::new_adt(tcx, adt, args);
+//     let param_env = tcx.param_env(adt.did());
+
+//     ty_is_sync(tcx, ty, param_env)
+// }
+
+pub fn adt_identity_is_sync<'tcx>(tcx: TyCtxt<'tcx>, adt: AdtDef<'tcx>) -> bool {
+    let args = GenericArgs::identity_for_item(tcx, adt.did());
+    let ty = Ty::new_adt(tcx, adt, args);
+    let param_env = tcx.param_env(adt.did());
+
+    ty_is_sync(tcx, ty, param_env)
+}
+
+pub fn collect_user_defined_sync_structs<'tcx>(tcx: TyCtxt<'tcx>) {
+    let trait_def_id = if let Some(sync_trait) = tcx.lang_items().sync_trait() {
+        eprintln!("Sync trait: {:?}", sync_trait);
+        sync_trait
+    } else {
+        eprintln!("Sync trait not found");
+        return;
+    };
+    let crate_items = tcx.hir_crate_items(());
+    for item_id in crate_items.free_items() {
+        let item = tcx.hir_item(item_id);
+        if !item.is_adt() {
+            continue;
+        }
+        let local_def_id = item.owner_id.def_id;
+        let def_id = local_def_id.to_def_id();
+        if !def_id.is_local() {
+            continue;
+        }
+
+        if has_manual_trait_impl_for_adt(tcx, trait_def_id, def_id) {
+            eprintln!("Manual trait impl found for: {:?}", def_id);
+        }
+        if adt_identity_is_sync(tcx, tcx.adt_def(def_id)) {
+            eprintln!("Auto trait impl found for: {:?}", def_id);
+        }
+
+        // let result = ty_is_sync(
+        //     tcx,
+        //     Ty::new_adt(
+        //         tcx,
+        //         tcx.adt_def(def_id),
+        //         GenericArgs::identity_for_item(tcx, def_id),
+        //     ),
+        //     tcx.param_env(def_id),
+        // );
+        // eprintln!("auto: {:?}", result);
+
+        // let internal_adt = tcx.adt_def(def_id);
+
+        // eprintln!("{:?}, {:?}", internal_adt, internal_adt.adt_kind());
+    }
+}
+pub fn has_manual_trait_impl_for_adt<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_def_id: DefId,
+    adt_def_id: DefId,
+) -> bool {
+    for impl_local_def_id in tcx.local_trait_impls(trait_def_id) {
+        let impl_def_id = impl_local_def_id.to_def_id();
+
+        let trait_ref = tcx.impl_trait_ref(impl_def_id).instantiate_identity();
+
+        // This should already be `trait_def_id`, because we came from
+        // `local_trait_impls(trait_def_id)`, but keep the check for safety.
+        if trait_ref.def_id != trait_def_id {
+            continue;
+        }
+
+        let self_ty = trait_ref.self_ty();
+
+        if let ty::Adt(self_adt, _args) = self_ty.kind() {
+            if self_adt.did() == adt_def_id {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+fn run_ctx_demo<'tcx>(tcx: TyCtxt<'tcx>) -> ControlFlow<()> {
+    collect_user_defined_sync_structs(tcx);
+    ControlFlow::Continue(())
+}
+
+// fn run_demo() -> ControlFlow<()> {
+//     let local_crate = rustc_public::local_crate();
+//     let crate_name = local_crate.name;
+//     eprintln!("local: {}", crate_name);
+//     let external_crates = rustc_public::external_crates();
+//     for external_crate: Crate in external_crates {
+//         eprintln!("external: {}", external_crate.name);
+//     }
+//     ControlFlow::Continue(())
+// }
 
 fn run_resource_plugin() -> ControlFlow<()> {
     let local_crate = rustc_public::local_crate();
     let crate_name = local_crate.name;
-
-    if !should_analyze_crate(&crate_name) {
-        return ControlFlow::Continue(());
-    }
+    eprintln!("Analyzing {}", crate_name);
+    // if !should_analyze_crate(&crate_name) {
+    //     return ControlFlow::Continue(());
+    // }
 
     let mono_items = collect_local_instances();
     if mono_items.is_empty() {
         return ControlFlow::Continue(());
     }
+    eprintln!("Mono items: {}", mono_items.len());
 
-    let analysis = ResourceIdentityAnalysis::new();
-    let flow = analysis.analyze_crate(&mono_items);
-    emit_resource_report(&crate_name, &flow);
+    // let analysis = ResourceIdentityAnalysis::new();
+    // let flow = analysis.analyze_crate(&mono_items);
+    // emit_resource_report(&crate_name, &flow);
 
     ControlFlow::Continue(())
 }
@@ -65,6 +205,16 @@ fn normalize_crate_name(name: &str) -> String {
 }
 
 fn collect_local_instances() -> Vec<Instance> {
+    // for local_item in rustc_public::all_local_items() {
+    //     let is_collectible = if let Ok(instance) = Instance::try_from(local_item)
+    //         && instance.has_body()
+    //     {
+    //         true
+    //     } else {
+    //         false
+    //     };
+    //     eprintln!("{:?}: {}", local_item.trimmed_name(), is_collectible);
+    // }
     rustc_public::all_local_items()
         .into_iter()
         .filter_map(|item| Instance::try_from(item).ok())

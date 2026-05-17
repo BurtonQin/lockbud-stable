@@ -13,9 +13,10 @@ use super::classifier::{classify_channel_kind, classify_resource_kind_by_name};
 use super::escape::EscapeKind;
 use super::global_index::GlobalResourceIndex;
 use super::local_flow::{LocalResourceFlow, kind_from_constructor_name};
-use super::operation::ResourceOperationKind;
+use super::operation::{ResourceOperationKind, ResourceSet};
 use super::place::{AbstractPlace, MirLocation};
-use super::resource::{Confidence, ResourceId, ResourceOrigin};
+use super::query::{ResourceAliasKind, compare_resource_sets};
+use super::resource::{Confidence, ResourceId, ResourceKind, ResourceOrigin};
 use super::struct_index::StructResourceIndex;
 use super::summary::{AdtConcurrencySummary, ReceiverKind, ResourceAccess, SharedMethodSummary};
 
@@ -44,6 +45,60 @@ impl ResourceIdentityAnalysis {
         Some(self.analyze_body(&instance.name(), &body))
     }
 
+    pub fn resources_of(
+        &self,
+        flows: &CrateResourceFlow,
+        instance: &str,
+        place: &AbstractPlace,
+    ) -> ResourceSet {
+        flows
+            .flows
+            .get(instance)
+            .map(|flow| flow.resources_of(place))
+            .unwrap_or_default()
+    }
+
+    pub fn guard_source(
+        &self,
+        flows: &CrateResourceFlow,
+        instance: &str,
+        guard: &AbstractPlace,
+    ) -> ResourceSet {
+        flows
+            .flows
+            .get(instance)
+            .map(|flow| flow.guard_sources_of(guard))
+            .unwrap_or_default()
+    }
+
+    pub fn same_resource(&self, a: &ResourceSet, b: &ResourceSet) -> ResourceAliasKind {
+        compare_resource_sets(a, b)
+    }
+
+    pub fn same_lock_object(&self, a: &ResourceSet, b: &ResourceSet) -> ResourceAliasKind {
+        compare_resource_sets(
+            &filter_resources(a, is_lock_resource),
+            &filter_resources(b, is_lock_resource),
+        )
+    }
+
+    pub fn same_atomic_object(&self, a: &ResourceSet, b: &ResourceSet) -> ResourceAliasKind {
+        compare_resource_sets(
+            &filter_resources(a, |resource| {
+                matches!(resource.kind(), ResourceKind::Atomic(_))
+            }),
+            &filter_resources(b, |resource| {
+                matches!(resource.kind(), ResourceKind::Atomic(_))
+            }),
+        )
+    }
+
+    pub fn same_channel(&self, a: &ResourceSet, b: &ResourceSet) -> ResourceAliasKind {
+        let a_channels = channel_resources(a);
+        let b_channels = channel_resources(b);
+        compare_resource_sets(&a_channels, &b_channels)
+    }
+
     /// Analyze a set of mono items using bottom-up call-graph order.
     ///
     /// Builds a [`CallGraph`] from `mono_items`, then analyzes each
@@ -55,6 +110,7 @@ impl ResourceIdentityAnalysis {
 
         let mut callgraph = CallGraph::default();
         callgraph.analyze(mono_items);
+        eprintln!("CallGraph finished");
 
         let mut result = CrateResourceFlow::default();
 
@@ -73,6 +129,8 @@ impl ResourceIdentityAnalysis {
     }
 
     pub fn analyze_body(&self, function: &str, body: &Body) -> LocalResourceFlow {
+        eprintln!("analyzing body: {}", function);
+        eprintln!("body: {:?}", body);
         let cfg = ControlFlowGraph::new(body);
         let locals = body.locals();
         let mut flow = LocalResourceFlow::new();
@@ -115,7 +173,6 @@ impl ResourceIdentityAnalysis {
                     &block.terminator.kind,
                 );
             }
-
             if flow.state_size() == before_size {
                 break;
             }
@@ -522,6 +579,26 @@ fn operand_place(operand: &Operand) -> Option<AbstractPlace> {
     }
 }
 
+fn filter_resources(resources: &ResourceSet, keep: impl Fn(&ResourceId) -> bool) -> ResourceSet {
+    resources
+        .iter()
+        .filter(|resource| keep(resource))
+        .cloned()
+        .collect()
+}
+
+fn is_lock_resource(resource: &ResourceId) -> bool {
+    matches!(resource.kind(), ResourceKind::Mutex | ResourceKind::RwLock)
+}
+
+fn channel_resources(resources: &ResourceSet) -> ResourceSet {
+    resources
+        .iter()
+        .filter(|resource| matches!(resource.kind(), ResourceKind::Channel(_)))
+        .cloned()
+        .collect()
+}
+
 fn callee_name(func: &Operand, locals: &[LocalDecl]) -> Option<String> {
     let func_ty = func.ty(locals).ok()?;
     match func_ty.kind() {
@@ -644,5 +721,65 @@ fn channel_operation_kind(name: &str) -> Option<ResourceOperationKind> {
         Some(ResourceOperationKind::Recv)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::analysis::resource::resource::{AtomicKind, ChannelKind};
+
+    fn loc(stmt: usize) -> MirLocation {
+        MirLocation::from_statement(0, stmt)
+    }
+
+    fn local_resource(kind: ResourceKind, stmt: usize) -> ResourceId {
+        ResourceId::new(
+            kind,
+            ResourceOrigin::Local {
+                function: "crate::f".to_string(),
+                loc: loc(stmt),
+                ty: "resource".to_string(),
+            },
+            Confidence::Inferred,
+        )
+    }
+
+    #[test]
+    fn top_level_queries_compare_resource_classes() {
+        let analysis = ResourceIdentityAnalysis::new();
+        let lock = local_resource(ResourceKind::Mutex, 1);
+        let atomic = local_resource(ResourceKind::Atomic(AtomicKind::Bool), 2);
+        let left = HashSet::from([lock.clone(), atomic.clone()]);
+        let right = HashSet::from([lock, atomic.clone()]);
+
+        assert_eq!(
+            analysis.same_resource(&left, &right),
+            ResourceAliasKind::MaySame
+        );
+        assert_eq!(
+            analysis.same_lock_object(&left, &right),
+            ResourceAliasKind::MustSame
+        );
+        assert_eq!(
+            analysis.same_atomic_object(&left, &right),
+            ResourceAliasKind::MustSame
+        );
+    }
+
+    #[test]
+    fn top_level_channel_query_ignores_non_channel_resources() {
+        let analysis = ResourceIdentityAnalysis::new();
+        let lock = local_resource(ResourceKind::Mutex, 1);
+        let channel = local_resource(ResourceKind::Channel(ChannelKind::StdMpsc), 2);
+        let left = HashSet::from([lock, channel.clone()]);
+        let right = HashSet::from([channel]);
+
+        assert_eq!(
+            analysis.same_channel(&left, &right),
+            ResourceAliasKind::MustSame
+        );
     }
 }

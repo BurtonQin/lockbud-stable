@@ -8,10 +8,14 @@ extern crate rustc_public;
 extern crate rustc_trait_selection;
 
 mod analysis;
+mod cache;
+mod diagnostic;
+mod protocol;
+mod server;
+mod session;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::io::Read;
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
@@ -21,52 +25,35 @@ use analysis::resource::resource::{
     AtomicKind, ChannelKind, ResourceId, ResourceKind, ResourceOrigin,
 };
 use analysis::unstable::SyncAdts;
+use protocol::RequestEnvelope;
 
 use rustc_middle::ty::TyCtxt;
 use rustc_public::mir::mono::Instance;
-use rustc_public::{CompilerError, run, run_with_tcx};
-
-use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-
-#[derive(Debug, Deserialize)]
-struct Request {
-    id: u64,
-    method: String,
-
-    #[serde(default)]
-    params: serde_json::Value,
-}
-
-#[derive(Debug, Serialize)]
-struct Response {
-    id: u64,
-    ok: bool,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<serde_json::Value>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct SyncAdtView {
-    name: String,
-    def_path: String,
-}
-
-struct RequestEnvelope {
-    request: Request,
-    response_tx: std::sync::mpsc::Sender<Response>,
-}
+use rustc_public::{CompilerError, run_with_tcx};
+use server::spawn_tcp_server;
+use session::LiveSession;
 
 fn main() -> ExitCode {
     let rustc_args: Vec<String> = env::args().collect();
-    match run_with_tcx!(&rustc_args, long_session) {
-        Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    let mode = env::var("LOCKBUD_MODE").unwrap_or_else(|_| "oneshot".to_string());
+
+    match mode.as_str() {
+        "server" => match run_with_tcx!(&rustc_args, long_session) {
+            Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => {
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        },
+        "oneshot" => match run_with_tcx!(&rustc_args, run_resource_plugin) {
+            Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => {
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        },
+        other => {
+            eprintln!("[lockbud] unsupported LOCKBUD_MODE `{other}`; use `oneshot` or `server`");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -81,20 +68,18 @@ fn long_session(tcx: TyCtxt<'_>) -> ControlFlow<()> {
     eprintln!("[lockbud] starting live session for crate `{}`", crate_name);
 
     let (request_tx, request_rx) = std::sync::mpsc::channel::<RequestEnvelope>();
+    let addr = env::var("LOCKBUD_SERVER_ADDR").unwrap_or_else(|_| "127.0.0.1:7878".to_string());
+    let server_thread = spawn_tcp_server(&addr, request_tx);
 
-    let server_thread = spawn_tcp_server("127.0.0.1:7878", request_tx);
-
-    let mut session = LiveSession::new(tcx);
+    let mut session = LiveSession::new(tcx, crate_name.to_string());
 
     loop {
         match request_rx.recv() {
             Ok(envelope) => {
-                let should_exit = envelope.request.method == "exit";
-
                 let response = session.handle_request(envelope.request);
                 let _ = envelope.response_tx.send(response);
 
-                if should_exit {
+                if session.is_exiting() {
                     eprintln!("[lockbud] exiting live session");
                     break;
                 }
@@ -110,215 +95,6 @@ fn long_session(tcx: TyCtxt<'_>) -> ControlFlow<()> {
     let _ = server_thread.join();
 
     ControlFlow::Continue(())
-}
-
-fn spawn_tcp_server(
-    addr: &str,
-    request_tx: std::sync::mpsc::Sender<RequestEnvelope>,
-) -> std::thread::JoinHandle<()> {
-    let addr = addr.to_string();
-
-    std::thread::spawn(move || {
-        eprintln!("[lockbud] TCP server binding {addr}");
-
-        let listener =
-            TcpListener::bind(&addr).unwrap_or_else(|err| panic!("failed to bind {addr}: {err}"));
-
-        eprintln!("[lockbud] TCP server listening on {addr}");
-
-        for stream_result in listener.incoming() {
-            let mut stream = match stream_result {
-                Ok(stream) => stream,
-                Err(err) => {
-                    eprintln!("[lockbud] accept error: {err}");
-                    continue;
-                }
-            };
-
-            eprintln!("[lockbud] client connected");
-
-            let reader_stream = match stream.try_clone() {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("[lockbud] stream clone error: {err}");
-                    continue;
-                }
-            };
-
-            let reader = BufReader::new(reader_stream);
-
-            for line_result in reader.lines() {
-                let line = match line_result {
-                    Ok(line) => {
-                        eprintln!("[lockbud] read socket line: {line:?}");
-                        line
-                    }
-                    Err(err) => {
-                        eprintln!("[lockbud] socket read error: {err}");
-                        break;
-                    }
-                };
-
-                if line.trim().is_empty() {
-                    continue;
-                }
-
-                let request: Request = match serde_json::from_str(&line) {
-                    Ok(request) => request,
-                    Err(err) => {
-                        let response = Response {
-                            id: 0,
-                            ok: false,
-                            result: None,
-                            error: Some(format!("invalid JSON request: {err}; input={line:?}")),
-                        };
-
-                        write_response(&mut stream, response);
-                        continue;
-                    }
-                };
-
-                let should_exit = request.method == "exit";
-
-                let (response_tx, response_rx) = std::sync::mpsc::channel::<Response>();
-
-                let envelope = RequestEnvelope {
-                    request,
-                    response_tx,
-                };
-
-                if request_tx.send(envelope).is_err() {
-                    let response = Response {
-                        id: 0,
-                        ok: false,
-                        result: None,
-                        error: Some("compiler session is gone".to_string()),
-                    };
-
-                    write_response(&mut stream, response);
-                    return;
-                }
-
-                match response_rx.recv() {
-                    Ok(response) => {
-                        write_response(&mut stream, response);
-                    }
-                    Err(err) => {
-                        eprintln!("[lockbud] response receive error: {err}");
-                        break;
-                    }
-                }
-
-                if should_exit {
-                    eprintln!("[lockbud] TCP server received exit");
-                    return;
-                }
-            }
-
-            eprintln!("[lockbud] client disconnected");
-        }
-    })
-}
-
-fn write_response(stream: &mut std::net::TcpStream, response: Response) {
-    match serde_json::to_string(&response) {
-        Ok(line) => {
-            let _ = writeln!(stream, "{line}");
-            let _ = stream.flush();
-        }
-        Err(err) => {
-            let fallback = Response {
-                id: response.id,
-                ok: false,
-                result: None,
-                error: Some(format!("failed to serialize response: {err}")),
-            };
-
-            if let Ok(line) = serde_json::to_string(&fallback) {
-                let _ = writeln!(stream, "{line}");
-                let _ = stream.flush();
-            }
-        }
-    }
-}
-
-struct LiveSession<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    // Later add caches here.
-    // sync_adts_cache: Option<Vec<SyncAdtView>>,
-    // body_cache: HashMap<DefId, BodySummary>,
-    // resource_cache: HashMap<FunctionId, ResourceSummary>,
-}
-
-impl<'tcx> LiveSession<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>) -> Self {
-        Self { tcx }
-    }
-
-    fn handle_request(&mut self, request: Request) -> Response {
-        match request.method.as_str() {
-            "ping" => Response {
-                id: request.id,
-                ok: true,
-                result: Some(serde_json::json!("pong")),
-                error: None,
-            },
-
-            "sync_adts" => self.handle_sync_adts(request.id),
-
-            "exit" => Response {
-                id: request.id,
-                ok: true,
-                result: Some(serde_json::json!("bye")),
-                error: None,
-            },
-
-            other => Response {
-                id: request.id,
-                ok: false,
-                result: None,
-                error: Some(format!("unknown method `{other}`")),
-            },
-        }
-    }
-
-    fn handle_sync_adts(&mut self, id: u64) -> Response {
-        let Some(sync_adts) = SyncAdts::collect(self.tcx) else {
-            return Response {
-                id,
-                ok: true,
-                result: Some(serde_json::json!([])),
-                error: None,
-            };
-        };
-
-        let views: Vec<SyncAdtView> = sync_adts
-            .sync_adts
-            .into_iter()
-            .map(|adt| {
-                // Replace these fields with your real SyncAdt structure.
-                SyncAdtView {
-                    name: format!("{:?}", adt),
-                    def_path: format!("{:?}", adt),
-                }
-            })
-            .collect();
-
-        Response {
-            id,
-            ok: true,
-            result: Some(serde_json::to_value(views).unwrap()),
-            error: None,
-        }
-    }
-}
-
-fn main_single() -> ExitCode {
-    let rustc_args: Vec<String> = env::args().collect();
-    match run_with_tcx!(&rustc_args, run_resource_plugin) {
-        Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
-    }
 }
 
 #[allow(dead_code)]

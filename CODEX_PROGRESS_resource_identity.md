@@ -50,3 +50,17 @@ Updated: 2026-05-16
 
 - JSON-facing output remains deterministic by sorting resource labels and JSON resource IDs during report generation.
 - No blocker file was written because the plan is complete.
+
+## Live Session Recheck 2026-05-18
+
+- Extracted live-session protocol, diagnostics, cache, TCP server, and session dispatch into dedicated modules.
+- Preserved existing demo behavior by making `LOCKBUD_MODE=oneshot` the default; `LOCKBUD_MODE=server` starts the live `TyCtxt` session.
+- Added structured JSON methods for `ping`, `session.info`, `sync_adts`, `function.search`, `diagnostics.run`, `cache.summary`, `mcp.tools`, and `exit`.
+- Updated `lockbud_client` to decode structured protocol errors.
+- `cargo check --bin lockbud_client` passed.
+- `cargo check --bin lockbud-stable` passed.
+- `cargo test` passed: 95 tests.
+- `cargo build --bin lockbud-stable` passed.
+- `bash scripts/gen_all_toy_json.sh` passed and skipped `toys/reth`.
+- `python3 scripts/check_all_toy_json.py target/lockbud-json/toys` passed: 25 toy JSON files validated.
+- `cargo metadata --manifest-path toys/reth/Cargo.toml --no-deps --format-version 1` passed; full live-server reth smoke could not be completed in this sandbox because localhost TCP bind is denied.

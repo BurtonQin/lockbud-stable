@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
 
@@ -23,7 +23,16 @@ struct Response {
     result: Option<Value>,
 
     #[serde(default)]
-    error: Option<String>,
+    error: Option<ProtocolError>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ProtocolError {
+    code: String,
+    message: String,
+
+    #[serde(default)]
+    details: Option<Value>,
 }
 
 fn main() -> ExitCode {

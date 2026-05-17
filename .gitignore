@@ -17,3 +17,4 @@
 
 /results
 /toys
+scripts/__pycache__/*

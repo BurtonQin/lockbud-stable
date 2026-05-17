@@ -59,13 +59,219 @@ fn main() {
             .iter()
             .any(|arg| arg.starts_with(print))
         {
-            // If a --print option is given on the command line we wont get called to analyze
-            // anything. We also don't want to the caller to know that LOCKBUD adds configuration
-            // parameters to the command line, lest the caller be cargo and it panics because
-            // the output from --print=cfg is not what it expects.
-        } else {
-            let sysroot = "--sysroot";
-            if !rustc_command_line_arguments
+            continue;
+        }
+
+        eprintln!("lockbud-resource: function={function}");
+        let operations = unique_report_operations(&local_flow.operations);
+        for operation in &operations {
+            eprintln!(
+                "  op={:?} span={} resources=[{}]",
+                operation.kind,
+                operation_span(operation),
+                format_resources(operation.resources.iter())
+            );
+        }
+        emit_double_lock_findings(&operations);
+        for escape in &local_flow.escapes {
+            let span = escape
+                .span
+                .clone()
+                .unwrap_or_else(|| loc_fallback(&escape.loc));
+            eprintln!(
+                "  escape={:?} span={} resource={}",
+                escape.kind,
+                span,
+                format_resource(&escape.resource)
+            );
+        }
+        for warning in &local_flow.warnings {
+            eprintln!("  warning={warning:?}");
+        }
+    }
+
+    emit_inter_method_struct_findings(flow);
+    emit_channel_findings(flow);
+    emit_async_analysis_gap_if_relevant(crate_name, flow);
+}
+
+fn emit_async_analysis_gap_if_relevant(crate_name: &str, flow: &CrateResourceFlow) {
+    if !crate_looks_async(crate_name) {
+        return;
+    }
+    let operation_count: usize = flow
+        .flows
+        .values()
+        .map(|local_flow| local_flow.operations.len())
+        .sum();
+    if operation_count != 0 {
+        return;
+    }
+
+    eprintln!(
+        "lockbud-resource: finding={{\"AsyncAnalysisIncomplete\":{{\"bug_kind\":\"AsyncAnalysisIncomplete\",\"possibility\":\"Unknown\",\"diagnosis\":{{\"crate\":\"{}\",\"reason\":\"rustc_public did not expose analyzable coroutine bodies, so tokio mutex/channel/select waits could not be lowered to resource operations\"}},\"explanation\":\"Async deadlock detection needs coroutine MIR: awaited tokio mutex locks, channel sends/receives, and select branches must be represented as wait operations before Lockbud can build the async dependency graph\"}}}}",
+        json_escape(crate_name),
+    );
+}
+
+fn crate_looks_async(crate_name: &str) -> bool {
+    crate_name.contains("tokio") || manifest_contains("tokio")
+}
+
+fn manifest_contains(needle: &str) -> bool {
+    let Ok(dir) = env::var("CARGO_MANIFEST_DIR") else {
+        return false;
+    };
+    std::fs::read_to_string(std::path::Path::new(&dir).join("Cargo.toml"))
+        .is_ok_and(|manifest| manifest.contains(needle))
+}
+
+fn unique_report_operations(operations: &[ResourceOperation]) -> Vec<ResourceOperation> {
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for operation in operations {
+        let key = format!(
+            "{:?}|{}|{}",
+            operation.kind,
+            operation_span(operation),
+            format_resources(operation.resources.iter())
+        );
+        if seen.insert(key) {
+            unique.push(operation.clone());
+        }
+    }
+    unique
+}
+
+fn format_resources<'a>(resources: impl Iterator<Item = &'a ResourceId>) -> String {
+    let mut labels: Vec<_> = resources.map(format_resource).collect();
+    labels.sort();
+    labels.join(", ")
+}
+
+fn format_resource(resource: &ResourceId) -> String {
+    format!(
+        "#{:?}:{}:{}",
+        resource.key.0,
+        resource_report_type(resource, None),
+        format_origin(&resource.origin())
+    )
+}
+
+fn emit_double_lock_findings(operations: &[ResourceOperation]) {
+    let mut held: Vec<(ResourceId, &ResourceOperation)> = Vec::new();
+    for operation in operations {
+        match operation.kind {
+            ResourceOperationKind::Lock
+            | ResourceOperationKind::TryLock
+            | ResourceOperationKind::RwRead
+            | ResourceOperationKind::RwWrite => {
+                for resource in &operation.resources {
+                    if let Some((_, first)) = held.iter().find(|(held, first)| {
+                        held == resource
+                            && is_double_lock_pair(resource, &first.kind, &operation.kind)
+                    }) {
+                        eprintln!(
+                            "  finding={{\"DoubleLock\":{{\"bug_kind\":\"DoubleLock\",\"possibility\":\"Definitely\",\"diagnosis\":{{\"first_lock_type\":\"{}\",\"first_lock_span\":\"{}\",\"second_lock_type\":\"{}\",\"second_lock_span\":\"{}\",\"callchains\":[]}},\"explanation\":\"The first lock is not released when acquiring the second lock\"}}}}",
+                            json_escape(&resource_report_type(resource, Some(&first.kind))),
+                            json_escape(&operation_span(first)),
+                            json_escape(&resource_report_type(resource, Some(&operation.kind))),
+                            json_escape(&operation_span(operation)),
+                        );
+                    }
+                    held.push((resource.clone(), operation));
+                }
+            }
+            ResourceOperationKind::UnlockByDrop => {
+                held.retain(|(held_resource, _)| !operation.resources.contains(held_resource));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_inter_method_struct_findings(flow: &CrateResourceFlow) {
+    let mut emitted = HashSet::new();
+    for (caller, caller_flow) in &flow.flows {
+        for call in &caller_flow.method_calls {
+            let Some(callee_flow) = flow.flows.get(&call.callee) else {
+                continue;
+            };
+            let held = held_locks_at_call(&caller_flow.operations, call);
+            if held.is_empty() {
+                continue;
+            }
+
+            for callee_op in lock_operations(&callee_flow.operations) {
+                for resource in &callee_op.resources {
+                    let Some(first) = held.get(resource) else {
+                        continue;
+                    };
+                    if !is_struct_field_resource(resource) {
+                        continue;
+                    }
+                    if !is_double_lock_pair(resource, &first.kind, &callee_op.kind) {
+                        continue;
+                    }
+
+                    let key = format!(
+                        "{}|{}|{}|{}|{}",
+                        caller,
+                        call.callee,
+                        resource.key.0,
+                        operation_span(first),
+                        operation_span(callee_op)
+                    );
+                    if !emitted.insert(key) {
+                        continue;
+                    }
+
+                    eprintln!(
+                        "lockbud-resource: finding={{\"DoubleLock\":{{\"bug_kind\":\"DoubleLock\",\"possibility\":\"{}\",\"diagnosis\":{{\"first_lock_type\":\"{}\",\"first_lock_span\":\"{}\",\"second_lock_type\":\"{}\",\"second_lock_span\":\"{}\",\"callchains\":[[[\"{}\"]]],\"caller\":\"{}\",\"callee\":\"{}\",\"resource\":\"{}\"}},\"explanation\":\"A shared-reference method holds a struct-field lock while calling another method that may acquire the same field resource\"}}}}",
+                        if is_self_receiver(call) {
+                            "Definitely"
+                        } else {
+                            "Possibly"
+                        },
+                        json_escape(&resource_report_type(resource, Some(&first.kind))),
+                        json_escape(&operation_span(first)),
+                        json_escape(&resource_report_type(resource, Some(&callee_op.kind))),
+                        json_escape(&operation_span(callee_op)),
+                        json_escape(&method_call_span(call)),
+                        json_escape(caller),
+                        json_escape(&call.callee),
+                        json_escape(&format_origin(&resource.origin())),
+                    );
+                }
+            }
+        }
+    }
+
+    emit_lock_order_cycle_findings(flow);
+}
+
+#[derive(Clone)]
+struct LockOrderEdge {
+    function: String,
+    from: ResourceId,
+    to: ResourceId,
+    from_op: ResourceOperation,
+    to_op: ResourceOperation,
+}
+
+fn emit_lock_order_cycle_findings(flow: &CrateResourceFlow) {
+    let mut by_adt: HashMap<String, Vec<LockOrderEdge>> = HashMap::new();
+    for (function, local_flow) in &flow.flows {
+        let locks: Vec<_> = lock_operations(&local_flow.operations)
+            .filter(|operation| operation.resources.iter().any(is_struct_field_resource))
+            .cloned()
+            .collect();
+
+        for pair in locks.windows(2) {
+            let left = &pair[0];
+            let right = &pair[1];
+            for from in left
+                .resources
                 .iter()
                 .any(|arg| arg.starts_with(sysroot))
             {
@@ -77,7 +283,54 @@ fn main() {
             let always_encode_mir = "always-encode-mir";
             if !rustc_command_line_arguments
                 .iter()
+<<<<<<< HEAD
                 .any(|arg| arg.ends_with(always_encode_mir))
+=======
+                .map(|edge| {
+                    format!(
+                        "{{\"method\":\"{}\",\"first_lock_type\":\"{}\",\"first_lock_span\":\"{}\",\"second_lock_type\":\"{}\",\"second_lock_span\":\"{}\",\"order\":\"{} -> {}\"}}",
+                        json_escape(&edge.function),
+                        json_escape(&resource_report_type(&edge.from, Some(&edge.from_op.kind))),
+                        json_escape(&operation_span(&edge.from_op)),
+                        json_escape(&resource_report_type(&edge.to, Some(&edge.to_op.kind))),
+                        json_escape(&operation_span(&edge.to_op)),
+                        json_escape(&format_origin(&edge.from.origin())),
+                        json_escape(&format_origin(&edge.to.origin())),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+
+            eprintln!(
+                "lockbud-resource: finding={{\"LockOrderCycle\":{{\"bug_kind\":\"LockOrderCycle\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"adt\":\"{}\",\"cycle\":[{}]}},\"explanation\":\"Shared-reference methods acquire struct-field resources in a cyclic order; concurrent calls on the same instance may deadlock\"}}}}",
+                json_escape(&adt),
+                order
+            );
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ChannelOpEvidence {
+    function: String,
+    operation: ResourceOperation,
+    held_locks: HashMap<ResourceId, ResourceOperation>,
+}
+
+fn emit_channel_findings(flow: &CrateResourceFlow) {
+    let mut channel_ops: HashMap<ResourceId, Vec<ChannelOpEvidence>> = HashMap::new();
+
+    for (function, local_flow) in &flow.flows {
+        let operations = unique_report_operations(&local_flow.operations);
+        for operation in &operations {
+            if !is_channel_wait_operation(&operation.kind) {
+                continue;
+            }
+            for channel in operation
+                .resources
+                .iter()
+                .filter(|resource| matches!(resource.kind(), ResourceKind::Channel(_)))
+>>>>>>> c7ae684 (Add resource identity implementation plan)
             {
                 // Tell compiler to emit MIR into crate for every function with a body.
                 rustc_command_line_arguments.push(format!("-Z{always_encode_mir}"));
@@ -91,17 +344,594 @@ fn main() {
     std::process::exit(exit_code);
 }
 
-fn find_sysroot() -> String {
-    let home = option_env!("RUSTUP_HOME");
-    let toolchain = option_env!("RUSTUP_TOOLCHAIN");
-    #[allow(clippy::option_env_unwrap)]
-    match (home, toolchain) {
-        (Some(home), Some(toolchain)) => format!("{}/toolchains/{}", home, toolchain),
-        _ => option_env!("RUST_SYSROOT")
-            .expect(
-                "Could not find sysroot. Specify the RUST_SYSROOT environment variable, \
-                 or use rustup to set the compiler to use for LOCKBUD",
-            )
-            .to_owned(),
+fn emit_channel_orphan_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpEvidence>>) {
+    let mut emitted = HashSet::new();
+    for (channel, operations) in channel_ops {
+        let has_send = operations
+            .iter()
+            .any(|evidence| evidence.operation.kind == ResourceOperationKind::Send);
+        if has_send {
+            continue;
+        }
+        for recv in operations
+            .iter()
+            .filter(|evidence| evidence.operation.kind == ResourceOperationKind::Recv)
+        {
+            let key = format!(
+                "orphan|{}|{}",
+                channel.key.0,
+                operation_span(&recv.operation)
+            );
+            if !emitted.insert(key) {
+                continue;
+            }
+            eprintln!(
+                "lockbud-resource: finding={{\"ChannelRecvWithoutSend\":{{\"bug_kind\":\"ChannelRecvWithoutSend\",\"possibility\":\"Definitely\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"recv_span\":\"{}\",\"recv_function\":\"{}\",\"blocking_operation\":\"Recv\"}},\"explanation\":\"A blocking receive is executed on a channel for which this crate contains no matching send operation; if a sender endpoint remains alive, the receive can wait forever\"}}}}",
+                json_escape(&format_origin(&channel.origin())),
+                json_escape(&resource_report_type(channel, Some(&recv.operation.kind))),
+                json_escape(&operation_span(&recv.operation)),
+                json_escape(&recv.function),
+            );
+        }
     }
+}
+
+fn emit_sync_channel_order_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpEvidence>>) {
+    let mut emitted = HashSet::new();
+    for (channel, operations) in channel_ops {
+        if !matches!(
+            channel.kind(),
+            ResourceKind::Channel(ChannelKind::StdSyncMpsc)
+        ) {
+            continue;
+        }
+        let mut ordered = operations.clone();
+        ordered.sort_by_key(|evidence| loc_sort_key(&evidence.operation.loc));
+        let mut seen_recv = false;
+        for evidence in ordered {
+            match evidence.operation.kind {
+                ResourceOperationKind::Recv | ResourceOperationKind::TryRecv => {
+                    seen_recv = true;
+                }
+                ResourceOperationKind::Send if !seen_recv => {
+                    let key = format!(
+                        "sync-send-before-recv|{}|{}",
+                        channel.key.0,
+                        operation_span(&evidence.operation)
+                    );
+                    if !emitted.insert(key) {
+                        continue;
+                    }
+                    eprintln!(
+                        "lockbud-resource: finding={{\"SyncChannelSendBeforeRecv\":{{\"bug_kind\":\"SyncChannelSendBeforeRecv\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"send_span\":\"{}\",\"send_function\":\"{}\",\"blocking_operation\":\"Send\",\"known_prior_recv\":false}},\"explanation\":\"A send on a synchronous channel appears before any receive on the same channel. This is definitely blocking for zero-capacity sync_channel(0), and may block for bounded channels when the buffer is full\"}}}}",
+                        json_escape(&format_origin(&channel.origin())),
+                        json_escape(&resource_report_type(
+                            channel,
+                            Some(&evidence.operation.kind)
+                        )),
+                        json_escape(&operation_span(&evidence.operation)),
+                        json_escape(&evidence.function),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn emit_channel_lock_findings(channel_ops: &HashMap<ResourceId, Vec<ChannelOpEvidence>>) {
+    let mut emitted_waits = HashSet::new();
+    let mut emitted_cycles = HashSet::new();
+
+    for (channel, operations) in channel_ops {
+        for wait in operations.iter().filter(|evidence| {
+            is_blocking_channel_operation(&evidence.operation.kind)
+                && !evidence.held_locks.is_empty()
+        }) {
+            for (lock, lock_op) in &wait.held_locks {
+                let key = format!(
+                    "held-wait|{}|{}|{}",
+                    channel.key.0,
+                    lock.key.0,
+                    operation_span(&wait.operation)
+                );
+                if emitted_waits.insert(key) {
+                    eprintln!(
+                        "lockbud-resource: finding={{\"LockHeldAcrossChannelWait\":{{\"bug_kind\":\"LockHeldAcrossChannelWait\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"lock_type\":\"{}\",\"lock_span\":\"{}\",\"channel\":\"{}\",\"channel_type\":\"{}\",\"wait_kind\":\"{:?}\",\"wait_span\":\"{}\",\"function\":\"{}\"}},\"explanation\":\"A blocking channel operation is reached while a lock guard is still live. If the matching sender or receiver needs the same lock, the program can deadlock\"}}}}",
+                        json_escape(&resource_report_type(lock, Some(&lock_op.kind))),
+                        json_escape(&operation_span(lock_op)),
+                        json_escape(&format_origin(&channel.origin())),
+                        json_escape(&resource_report_type(channel, Some(&wait.operation.kind))),
+                        wait.operation.kind,
+                        json_escape(&operation_span(&wait.operation)),
+                        json_escape(&wait.function),
+                    );
+                }
+
+                for peer in operations.iter().filter(|peer| {
+                    peer.operation.kind != wait.operation.kind && peer.held_locks.contains_key(lock)
+                }) {
+                    let mut wait_pair = [
+                        operation_span(&wait.operation),
+                        operation_span(&peer.operation),
+                    ];
+                    wait_pair.sort();
+                    let cycle_key = format!(
+                        "channel-lock-cycle|{}|{}|{}|{}",
+                        channel.key.0, lock.key.0, wait_pair[0], wait_pair[1]
+                    );
+                    if !emitted_cycles.insert(cycle_key) {
+                        continue;
+                    }
+                    let peer_lock = peer.held_locks.get(lock).unwrap_or(lock_op);
+                    eprintln!(
+                        "lockbud-resource: finding={{\"ChannelLockCycle\":{{\"bug_kind\":\"ChannelLockCycle\",\"possibility\":\"Possibly\",\"diagnosis\":{{\"channel\":\"{}\",\"channel_type\":\"{}\",\"lock_type\":\"{}\",\"first_wait\":{{\"function\":\"{}\",\"kind\":\"{:?}\",\"span\":\"{}\",\"held_lock_span\":\"{}\"}},\"peer_wait\":{{\"function\":\"{}\",\"kind\":\"{:?}\",\"span\":\"{}\",\"held_lock_span\":\"{}\"}}}},\"explanation\":\"Both sides of a channel dependency can be reached while holding the same lock. If either side waits for the other, the lock prevents progress\"}}}}",
+                        json_escape(&format_origin(&channel.origin())),
+                        json_escape(&resource_report_type(channel, Some(&wait.operation.kind))),
+                        json_escape(&resource_report_type(lock, Some(&lock_op.kind))),
+                        json_escape(&wait.function),
+                        wait.operation.kind,
+                        json_escape(&operation_span(&wait.operation)),
+                        json_escape(&operation_span(lock_op)),
+                        json_escape(&peer.function),
+                        peer.operation.kind,
+                        json_escape(&operation_span(&peer.operation)),
+                        json_escape(&operation_span(peer_lock)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn held_locks_at_operation<'a>(
+    operations: &'a [ResourceOperation],
+    target: &ResourceOperation,
+) -> HashMap<ResourceId, &'a ResourceOperation> {
+    let mut events: Vec<_> = operations
+        .iter()
+        .filter(|operation| loc_sort_key(&operation.loc) <= loc_sort_key(&target.loc))
+        .collect();
+    events.sort_by_key(|operation| loc_sort_key(&operation.loc));
+
+    let mut held = HashMap::new();
+    for operation in events {
+        if std::ptr::eq(operation, target)
+            || (operation.kind == target.kind
+                && operation_span(operation) == operation_span(target)
+                && operation.resources == target.resources)
+        {
+            break;
+        }
+        match operation.kind {
+            ResourceOperationKind::Lock
+            | ResourceOperationKind::TryLock
+            | ResourceOperationKind::RwRead
+            | ResourceOperationKind::RwWrite => {
+                for resource in &operation.resources {
+                    held.entry(resource.clone()).or_insert(operation);
+                }
+            }
+            ResourceOperationKind::UnlockByDrop => {
+                for resource in &operation.resources {
+                    held.remove(resource);
+                }
+            }
+            _ => {}
+        }
+    }
+    held
+}
+
+fn is_channel_wait_operation(kind: &ResourceOperationKind) -> bool {
+    matches!(
+        kind,
+        ResourceOperationKind::ChannelCreate
+            | ResourceOperationKind::Send
+            | ResourceOperationKind::Recv
+            | ResourceOperationKind::TryRecv
+    )
+}
+
+fn is_blocking_channel_operation(kind: &ResourceOperationKind) -> bool {
+    matches!(
+        kind,
+        ResourceOperationKind::Send | ResourceOperationKind::Recv
+    )
+}
+
+fn find_lock_order_cycle(edges: &[LockOrderEdge]) -> Option<Vec<LockOrderEdge>> {
+    for start in edges {
+        let mut path = vec![start.clone()];
+        if dfs_lock_cycle(edges, &start.to, &start.from, &mut path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn dfs_lock_cycle(
+    edges: &[LockOrderEdge],
+    current: &ResourceId,
+    target: &ResourceId,
+    path: &mut Vec<LockOrderEdge>,
+) -> bool {
+    if current == target {
+        return true;
+    }
+    if path.len() > edges.len() {
+        return false;
+    }
+
+    for edge in edges.iter().filter(|edge| &edge.from == current) {
+        if path
+            .iter()
+            .any(|seen| seen.from == edge.from && seen.to == edge.to)
+        {
+            continue;
+        }
+        path.push(edge.clone());
+        if dfs_lock_cycle(edges, &edge.to, target, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+fn held_locks_at_call<'a>(
+    operations: &'a [ResourceOperation],
+    call: &ResourceMethodCall,
+) -> HashMap<ResourceId, &'a ResourceOperation> {
+    let mut events: Vec<_> = operations
+        .iter()
+        .filter(|operation| loc_sort_key(&operation.loc) <= loc_sort_key(&call.loc))
+        .collect();
+    events.sort_by_key(|operation| loc_sort_key(&operation.loc));
+
+    let mut held = HashMap::new();
+    for operation in events {
+        match operation.kind {
+            ResourceOperationKind::Lock
+            | ResourceOperationKind::TryLock
+            | ResourceOperationKind::RwRead
+            | ResourceOperationKind::RwWrite => {
+                for resource in &operation.resources {
+                    held.entry(resource.clone()).or_insert(operation);
+                }
+            }
+            ResourceOperationKind::UnlockByDrop => {
+                for resource in &operation.resources {
+                    held.remove(resource);
+                }
+            }
+            _ => {}
+        }
+    }
+    held
+}
+
+fn lock_operations(operations: &[ResourceOperation]) -> impl Iterator<Item = &ResourceOperation> {
+    operations.iter().filter(|operation| {
+        matches!(
+            operation.kind,
+            ResourceOperationKind::Lock
+                | ResourceOperationKind::TryLock
+                | ResourceOperationKind::RwRead
+                | ResourceOperationKind::RwWrite
+        )
+    })
+}
+
+fn is_struct_field_resource(resource: &ResourceId) -> bool {
+    matches!(resource.origin(), ResourceOrigin::StructField { .. })
+}
+
+fn method_call_span(call: &ResourceMethodCall) -> String {
+    call.span.clone().unwrap_or_else(|| loc_fallback(&call.loc))
+}
+
+fn is_self_receiver(call: &ResourceMethodCall) -> bool {
+    call.receiver
+        .as_ref()
+        .and_then(|receiver| receiver.field_path_from_self(1))
+        .is_some_and(|path| path.0.is_empty())
+}
+
+fn resource_adt(resource: &ResourceId) -> Option<String> {
+    match &resource.origin() {
+        ResourceOrigin::StructField { adt_path, .. } => Some(adt_path.clone()),
+        _ => None,
+    }
+}
+
+fn loc_sort_key(loc: &analysis::resource::place::MirLocation) -> (usize, usize) {
+    (loc.block_id, loc.inst_id.unwrap_or(usize::MAX))
+}
+
+fn is_double_lock_pair(
+    resource: &ResourceId,
+    first: &ResourceOperationKind,
+    second: &ResourceOperationKind,
+) -> bool {
+    match resource.kind() {
+        ResourceKind::Mutex => true,
+        ResourceKind::RwLock => !matches!(
+            (first, second),
+            (ResourceOperationKind::RwRead, ResourceOperationKind::RwRead)
+        ),
+        _ => true,
+    }
+}
+
+fn operation_span(operation: &ResourceOperation) -> String {
+    operation
+        .span
+        .clone()
+        .unwrap_or_else(|| loc_fallback(&operation.loc))
+}
+
+fn loc_fallback(loc: &analysis::resource::place::MirLocation) -> String {
+    format!("bb{}:{:?}", loc.block_id, loc.inst_id)
+}
+
+fn resource_report_type(
+    resource: &ResourceId,
+    operation: Option<&ResourceOperationKind>,
+) -> String {
+    let origin = resource.origin();
+    let ty = resource_origin_type(&origin);
+    let inner = ty
+        .and_then(protected_data_type)
+        .unwrap_or_else(|| "unknown".to_string());
+    let family = ty.map(lock_family).unwrap_or("Resource");
+
+    match (&resource.kind(), operation) {
+        (ResourceKind::Mutex, _) => format!("{family}Mutex({inner})"),
+        (ResourceKind::RwLock, Some(ResourceOperationKind::RwRead)) => {
+            format!("{family}Read({inner})")
+        }
+        (ResourceKind::RwLock, Some(ResourceOperationKind::RwWrite)) => {
+            format!("{family}Write({inner})")
+        }
+        (ResourceKind::RwLock, _) => format!("{family}RwLock({inner})"),
+        (ResourceKind::Atomic(kind), _) => format_atomic_type(kind, ty, &inner),
+        (ResourceKind::Channel(kind), _) => format!("{kind:?}Channel"),
+        _ => format!("{:?}", resource.kind()),
+    }
+}
+
+fn resource_origin_type(origin: &ResourceOrigin) -> Option<&str> {
+    match origin {
+        ResourceOrigin::Static { ty, .. }
+        | ResourceOrigin::Local { ty, .. }
+        | ResourceOrigin::Argument { ty, .. }
+        | ResourceOrigin::Allocation { ty, .. }
+        | ResourceOrigin::Unknown { ty, .. } => Some(ty),
+        ResourceOrigin::StructField { field_ty, .. } => Some(field_ty),
+        ResourceOrigin::Channel { ty, .. } => Some(ty),
+    }
+}
+
+fn lock_family(ty: &str) -> &'static str {
+    if ty.contains("parking_lot") {
+        "ParkingLot"
+    } else if ty.contains("spin") {
+        "Spin"
+    } else if ty.contains("tokio::sync") {
+        "Tokio"
+    } else if ty.contains("std::sync") {
+        "Std"
+    } else {
+        "Custom"
+    }
+}
+
+fn protected_data_type(ty: &str) -> Option<String> {
+    let generic_types = generic_type_arguments(ty);
+    generic_types.last().map(|arg| pretty_type(arg))
+}
+
+fn format_atomic_type(kind: &AtomicKind, ty: Option<&str>, fallback_inner: &str) -> String {
+    if let Some(ty) = ty
+        && let Some(head) = type_head_name(ty)
+        && let Some(name) = head.rsplit("::").next()
+    {
+        return name.to_string();
+    }
+    match kind {
+        AtomicKind::Bool => "AtomicBool".to_string(),
+        AtomicKind::I8 => "AtomicI8".to_string(),
+        AtomicKind::I16 => "AtomicI16".to_string(),
+        AtomicKind::I32 => "AtomicI32".to_string(),
+        AtomicKind::I64 => "AtomicI64".to_string(),
+        AtomicKind::Isize => "AtomicIsize".to_string(),
+        AtomicKind::U8 => "AtomicU8".to_string(),
+        AtomicKind::U16 => "AtomicU16".to_string(),
+        AtomicKind::U32 => "AtomicU32".to_string(),
+        AtomicKind::U64 => "AtomicU64".to_string(),
+        AtomicKind::Usize => "AtomicUsize".to_string(),
+        AtomicKind::Ptr => format!("AtomicPtr({fallback_inner})"),
+        AtomicKind::Unknown => format!("Atomic({fallback_inner})"),
+    }
+}
+
+fn format_origin(origin: &ResourceOrigin) -> String {
+    match origin {
+        ResourceOrigin::Static { def_path, .. } => format!("static({def_path})"),
+        ResourceOrigin::StructField {
+            adt_path,
+            field_path,
+            ..
+        } => format!("field({adt_path}::{field_path:?})"),
+        ResourceOrigin::Local { function, loc, ty } => format!(
+            "local({function}@bb{}:{:?}:{})",
+            loc.block_id,
+            loc.inst_id,
+            short_type(ty)
+        ),
+        ResourceOrigin::Argument {
+            function,
+            local,
+            ty,
+        } => format!("arg({function}::{local}:{})", short_type(ty)),
+        ResourceOrigin::Allocation {
+            function,
+            loc,
+            allocator,
+            ..
+        } => format!(
+            "allocation({function}@bb{}:{:?}:{allocator:?})",
+            loc.block_id, loc.inst_id
+        ),
+        ResourceOrigin::Channel {
+            function,
+            loc,
+            channel_kind,
+            ..
+        } => format!(
+            "channel({function}@bb{}:{:?}:{channel_kind:?})",
+            loc.block_id, loc.inst_id
+        ),
+        ResourceOrigin::Unknown { reason, ty } => {
+            format!("unknown({}:{})", reason, short_type(ty))
+        }
+    }
+}
+
+fn short_type(ty: &str) -> String {
+    if let Some(name) = type_head_name(ty) {
+        if let Some(inner) = protected_data_type(ty)
+            && (name.contains("Mutex") || name.contains("RwLock"))
+        {
+            return format!("{name}<{inner}>");
+        }
+        return name.to_string();
+    }
+    pretty_primitive_type(ty).unwrap_or_else(|| {
+        const MAX_LEN: usize = 80;
+        if ty.len() <= MAX_LEN {
+            ty.to_string()
+        } else {
+            format!("{}...", &ty[..MAX_LEN])
+        }
+    })
+}
+
+fn type_head_name(ty: &str) -> Option<&str> {
+    ty.split_once("name: \"")
+        .and_then(|(_, after_name)| after_name.split_once('"').map(|(name, _)| name))
+}
+
+fn pretty_type(ty: &str) -> String {
+    if let Some(primitive) = pretty_primitive_type(ty) {
+        return primitive;
+    }
+    if let Some(name) = type_head_name(ty) {
+        let short = name.rsplit("::").next().unwrap_or(name);
+        let args = generic_type_arguments(ty);
+        if args.is_empty() {
+            short.to_string()
+        } else {
+            let rendered: Vec<_> = args.iter().map(|arg| pretty_type(arg)).collect();
+            format!("{short}<{}>", rendered.join(", "))
+        }
+    } else {
+        const MAX_LEN: usize = 80;
+        if ty.len() <= MAX_LEN {
+            ty.to_string()
+        } else {
+            format!("{}...", &ty[..MAX_LEN])
+        }
+    }
+}
+
+fn pretty_primitive_type(ty: &str) -> Option<String> {
+    let primitives = [
+        ("RigidTy(Bool)", "bool"),
+        ("RigidTy(Char)", "char"),
+        ("RigidTy(Str)", "str"),
+        ("RigidTy(Int(I8))", "i8"),
+        ("RigidTy(Int(I16))", "i16"),
+        ("RigidTy(Int(I32))", "i32"),
+        ("RigidTy(Int(I64))", "i64"),
+        ("RigidTy(Int(I128))", "i128"),
+        ("RigidTy(Int(Isize))", "isize"),
+        ("RigidTy(Uint(U8))", "u8"),
+        ("RigidTy(Uint(U16))", "u16"),
+        ("RigidTy(Uint(U32))", "u32"),
+        ("RigidTy(Uint(U64))", "u64"),
+        ("RigidTy(Uint(U128))", "u128"),
+        ("RigidTy(Uint(Usize))", "usize"),
+        ("RigidTy(Float(F32))", "f32"),
+        ("RigidTy(Float(F64))", "f64"),
+        ("RigidTy(Tuple([]))", "()"),
+    ];
+    primitives.iter().find_map(|(needle, label)| {
+        if ty.contains(needle) {
+            Some((*label).to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn generic_type_arguments(ty: &str) -> Vec<String> {
+    let Some(args_start) = ty.find("GenericArgs([") else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut entry_start = args_start + "GenericArgs([".len();
+    let bytes = ty.as_bytes();
+    let mut idx = entry_start;
+    while idx < bytes.len() {
+        match bytes[idx] as char {
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                push_type_arg(&mut args, &ty[entry_start..idx]);
+                break;
+            }
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            ',' if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                push_type_arg(&mut args, &ty[entry_start..idx]);
+                entry_start = idx + 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    args
+}
+
+fn push_type_arg(args: &mut Vec<String>, entry: &str) {
+    let entry = entry.trim();
+    if let Some(inner) = entry
+        .strip_prefix("Type(")
+        .and_then(|arg| arg.strip_suffix(')'))
+    {
+        args.push(inner.to_string());
+    }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }

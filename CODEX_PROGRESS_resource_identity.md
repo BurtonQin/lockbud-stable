@@ -25,6 +25,16 @@ Updated: 2026-05-16
 - `bash scripts/gen_all_toy_json.sh` passed and skipped `toys/reth`.
 - `python3 scripts/check_all_toy_json.py target/lockbud-json/toys` passed: 24 toy JSON files validated.
 
+## Recheck 2026-05-17
+
+- Added inter-method struct-field lock-order edges so callers holding a field lock across a method call contribute `held -> callee lock` order constraints.
+- `toys/conflict-inter` now emits a `LockOrderCycle` for `conflict_inter::Foo`: `mu1 -> rw1` through `std_mutex_1 -> std_rw_2`, and `rw1 -> mu1` through `std_rw_1 -> std_mutex_2`.
+- `cargo test` passed: 95 tests.
+- `cargo build` passed.
+- `bash scripts/gen_all_toy_json.sh` passed and skipped `toys/reth`.
+- `python3 scripts/check_all_toy_json.py target/lockbud-json/toys` passed: 25 toy JSON files validated.
+- `git diff --check` passed.
+
 ## Recheck 2026-05-16
 
 - `cargo test` passed: 92 tests.

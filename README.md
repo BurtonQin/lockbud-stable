@@ -100,14 +100,30 @@ RUSTC="$PWD/target/debug/lockbud-stable" \
 cargo check --manifest-path toys/lock-closure/Cargo.toml
 ```
 
-`LOCKBUD_TARGET_CRATE` is optional, but recommended. It prevents the plugin from
-analyzing dependency crates. The older `TARGET_CRATE_NAME` environment variable
-is also supported for compatibility with `run_demo.sh`.
+Detection scope is configured with environment variables so Cargo/rustc args are
+not polluted:
+
+- `LOCKBUD_ANALYSIS_SCOPE=workspace`: analyze workspace crates only. This is the
+  default. `LOCKBUD_SCOPE` is accepted as a shorter alias.
+- `LOCKBUD_ANALYSIS_SCOPE=local-only`: analyze only the local target crate.
+- `LOCKBUD_ANALYSIS_SCOPE=all`: include third-party dependency crates. This is
+  usually noisy and not recommended.
+- `LOCKBUD_ANALYSIS_SCOPE=custom`: analyze a local/workspace base plus an
+  allowlist of third-party crates. Set `LOCKBUD_ANALYSIS_BASE=local-only` or
+  `LOCKBUD_ANALYSIS_BASE=workspace`, then set
+  `LOCKBUD_THIRD_PARTY_ALLOWLIST=crate_a,crate_b`.
+
+`LOCKBUD_TARGET_CRATE` narrows the local target crate and is still supported.
+The older `TARGET_CRATE_NAME` environment variable is also supported for
+compatibility with `run_demo.sh`. For workspace scope, optional
+`LOCKBUD_WORKSPACE_ROOTS=/path/one,/path/two` can mark path dependencies as
+workspace crates when Cargo does not expose enough primary-package information.
 
 The crate name is normalized by replacing `-` with `_`, matching rustc crate
 names. For example:
 
 ```bash
+LOCKBUD_ANALYSIS_SCOPE=local-only \
 LOCKBUD_TARGET_CRATE=rwlock_read_write \
 RUSTC="$PWD/target/debug/lockbud-stable" \
 cargo check --manifest-path toys/rwlock-read-write/Cargo.toml
@@ -154,6 +170,7 @@ for manifest in toys/*/Cargo.toml; do
   name=$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")
   echo "CHECK $dir"
   cargo clean --manifest-path "$manifest" >/tmp/lockbud-toy-clean.log 2>&1
+  LOCKBUD_ANALYSIS_SCOPE=local-only \
   LOCKBUD_TARGET_CRATE="$name" \
   RUSTC="$PWD/target/debug/lockbud-stable" \
   cargo check --manifest-path "$manifest"

@@ -41,7 +41,8 @@ for manifest in "$ROOT"/toys/*/Cargo.toml; do
   echo "CHECK $toy_name"
   cargo clean --manifest-path "$manifest" >"$out_dir/cargo_clean.log" 2>&1 || true
 
-  if LOCKBUD_TARGET_CRATE="$target_crate" \
+  if LOCKBUD_ANALYSIS_SCOPE=local-only \
+    LOCKBUD_TARGET_CRATE="$target_crate" \
     RUSTC="$RUSTC_WRAPPER" \
     cargo check --manifest-path "$manifest" >"$log_file" 2>&1; then
     check_status=0

@@ -11,6 +11,7 @@ mod analysis;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::io::Read;
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
@@ -23,138 +24,304 @@ use analysis::unstable::SyncAdts;
 
 use rustc_middle::ty::TyCtxt;
 use rustc_public::mir::mono::Instance;
-use rustc_public::{CompilerError, Crate, CrateDef, run, run_with_tcx};
+use rustc_public::{CompilerError, run, run_with_tcx};
 
-// use rustc_hir::ItemKind;
-// use rustc_hir::def_id::DefId;
-// use rustc_middle::ty::{self, AdtDef, GenericArgs, ParamEnv, Ty};
-// // use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-// use rustc_middle::ty::TypingMode;
-// use rustc_trait_selection::infer::TyCtxtInferExt;
-// use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-// use rustc_trait_selection::traits::{Obligation, ObligationCause};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+
+#[derive(Debug, Deserialize)]
+struct Request {
+    id: u64,
+    method: String,
+
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct Response {
+    id: u64,
+    ok: bool,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SyncAdtView {
+    name: String,
+    def_path: String,
+}
+
+struct RequestEnvelope {
+    request: Request,
+    response_tx: std::sync::mpsc::Sender<Response>,
+}
 
 fn main() -> ExitCode {
     let rustc_args: Vec<String> = env::args().collect();
-    match run_with_tcx!(&rustc_args, run_ctx_demo) {
+    match run_with_tcx!(&rustc_args, long_session) {
         Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
-
-    // match run!(&rustc_args, run_resource_plugin) {
-    //     Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
-    //     Err(_) => ExitCode::FAILURE,
-    // }
-    // match run!(&rustc_args, run_demo) {
-    //     Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
-    //     Err(_) => ExitCode::FAILURE,
-    // }
 }
 
-// pub fn ty_is_sync<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, param_env: ParamEnv<'tcx>) -> bool {
-//     let Some(sync_def_id) = tcx.lang_items().sync_trait() else {
-//         return false;
-//     };
+fn long_session(tcx: TyCtxt<'_>) -> ControlFlow<()> {
+    let local_crate = rustc_public::local_crate();
+    let crate_name = local_crate.name;
 
-//     let trait_ref = ty::TraitRef::new(
-//         tcx,
-//         sync_def_id,
-//         [<rustc_middle::ty::Ty<'tcx> as Into<Ty>>::into(ty)],
-//     );
+    if !should_analyze_crate(&crate_name) {
+        return ControlFlow::Continue(());
+    }
 
-//     let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, trait_ref);
+    eprintln!("[lockbud] starting live session for crate `{}`", crate_name);
 
-//     let infcx = tcx.infer_ctxt().build(TypingMode::PostAnalysis);
+    let (request_tx, request_rx) = std::sync::mpsc::channel::<RequestEnvelope>();
 
-//     infcx.predicate_must_hold_modulo_regions(&obligation)
-// }
+    let server_thread = spawn_tcp_server("127.0.0.1:7878", request_tx);
 
-// // pub fn adt_identity_ty_is_sync<'tcx>(tcx: TyCtxt<'tcx>, adt: AdtDef<'tcx>) -> bool {
-// //     let args = GenericArgs::identity_for_item(tcx, adt.did());
-// //     let ty = Ty::new_adt(tcx, adt, args);
-// //     let param_env = tcx.param_env(adt.did());
+    let mut session = LiveSession::new(tcx);
 
-// //     ty_is_sync(tcx, ty, param_env)
-// // }
+    loop {
+        match request_rx.recv() {
+            Ok(envelope) => {
+                let should_exit = envelope.request.method == "exit";
 
-// pub fn adt_identity_is_sync<'tcx>(tcx: TyCtxt<'tcx>, adt: AdtDef<'tcx>) -> bool {
-//     let args = GenericArgs::identity_for_item(tcx, adt.did());
-//     let ty = Ty::new_adt(tcx, adt, args);
-//     let param_env = tcx.param_env(adt.did());
+                let response = session.handle_request(envelope.request);
+                let _ = envelope.response_tx.send(response);
 
-//     ty_is_sync(tcx, ty, param_env)
-// }
+                if should_exit {
+                    eprintln!("[lockbud] exiting live session");
+                    break;
+                }
+            }
 
-// pub fn collect_user_defined_sync_structs<'tcx>(tcx: TyCtxt<'tcx>) {
-//     let trait_def_id = if let Some(sync_trait) = tcx.lang_items().sync_trait() {
-//         eprintln!("Sync trait: {:?}", sync_trait);
-//         sync_trait
-//     } else {
-//         eprintln!("Sync trait not found");
-//         return;
-//     };
-//     let crate_items = tcx.hir_crate_items(());
-//     for item_id in crate_items.free_items() {
-//         let item = tcx.hir_item(item_id);
-//         if !item.is_adt() {
-//             continue;
-//         }
-//         let local_def_id = item.owner_id.def_id;
-//         let def_id = local_def_id.to_def_id();
-//         if !def_id.is_local() {
-//             continue;
-//         }
+            Err(err) => {
+                eprintln!("[lockbud] request channel closed: {err}");
+                break;
+            }
+        }
+    }
 
-//         if has_manual_trait_impl_for_adt(tcx, trait_def_id, def_id) {
-//             eprintln!("Manual trait impl found for: {:?}", def_id);
-//         }
-//         if adt_identity_is_sync(tcx, tcx.adt_def(def_id)) {
-//             eprintln!("Auto trait impl found for: {:?}", def_id);
-//         }
+    let _ = server_thread.join();
 
-//         // let result = ty_is_sync(
-//         //     tcx,
-//         //     Ty::new_adt(
-//         //         tcx,
-//         //         tcx.adt_def(def_id),
-//         //         GenericArgs::identity_for_item(tcx, def_id),
-//         //     ),
-//         //     tcx.param_env(def_id),
-//         // );
-//         // eprintln!("auto: {:?}", result);
+    ControlFlow::Continue(())
+}
 
-//         // let internal_adt = tcx.adt_def(def_id);
+fn spawn_tcp_server(
+    addr: &str,
+    request_tx: std::sync::mpsc::Sender<RequestEnvelope>,
+) -> std::thread::JoinHandle<()> {
+    let addr = addr.to_string();
 
-//         // eprintln!("{:?}, {:?}", internal_adt, internal_adt.adt_kind());
-//     }
-// }
-// pub fn has_manual_trait_impl_for_adt<'tcx>(
-//     tcx: TyCtxt<'tcx>,
-//     trait_def_id: DefId,
-//     adt_def_id: DefId,
-// ) -> bool {
-//     for impl_local_def_id in tcx.local_trait_impls(trait_def_id) {
-//         let impl_def_id = impl_local_def_id.to_def_id();
+    std::thread::spawn(move || {
+        eprintln!("[lockbud] TCP server binding {addr}");
 
-//         let trait_ref = tcx.impl_trait_ref(impl_def_id).instantiate_identity();
+        let listener =
+            TcpListener::bind(&addr).unwrap_or_else(|err| panic!("failed to bind {addr}: {err}"));
 
-//         // This should already be `trait_def_id`, because we came from
-//         // `local_trait_impls(trait_def_id)`, but keep the check for safety.
-//         if trait_ref.def_id != trait_def_id {
-//             continue;
-//         }
+        eprintln!("[lockbud] TCP server listening on {addr}");
 
-//         let self_ty = trait_ref.self_ty();
+        for stream_result in listener.incoming() {
+            let mut stream = match stream_result {
+                Ok(stream) => stream,
+                Err(err) => {
+                    eprintln!("[lockbud] accept error: {err}");
+                    continue;
+                }
+            };
 
-//         if let ty::Adt(self_adt, _args) = self_ty.kind() {
-//             if self_adt.did() == adt_def_id {
-//                 return true;
-//             }
-//         }
-//     }
+            eprintln!("[lockbud] client connected");
 
-//     false
-// }
+            let reader_stream = match stream.try_clone() {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[lockbud] stream clone error: {err}");
+                    continue;
+                }
+            };
+
+            let reader = BufReader::new(reader_stream);
+
+            for line_result in reader.lines() {
+                let line = match line_result {
+                    Ok(line) => {
+                        eprintln!("[lockbud] read socket line: {line:?}");
+                        line
+                    }
+                    Err(err) => {
+                        eprintln!("[lockbud] socket read error: {err}");
+                        break;
+                    }
+                };
+
+                if line.trim().is_empty() {
+                    continue;
+                }
+
+                let request: Request = match serde_json::from_str(&line) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        let response = Response {
+                            id: 0,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("invalid JSON request: {err}; input={line:?}")),
+                        };
+
+                        write_response(&mut stream, response);
+                        continue;
+                    }
+                };
+
+                let should_exit = request.method == "exit";
+
+                let (response_tx, response_rx) = std::sync::mpsc::channel::<Response>();
+
+                let envelope = RequestEnvelope {
+                    request,
+                    response_tx,
+                };
+
+                if request_tx.send(envelope).is_err() {
+                    let response = Response {
+                        id: 0,
+                        ok: false,
+                        result: None,
+                        error: Some("compiler session is gone".to_string()),
+                    };
+
+                    write_response(&mut stream, response);
+                    return;
+                }
+
+                match response_rx.recv() {
+                    Ok(response) => {
+                        write_response(&mut stream, response);
+                    }
+                    Err(err) => {
+                        eprintln!("[lockbud] response receive error: {err}");
+                        break;
+                    }
+                }
+
+                if should_exit {
+                    eprintln!("[lockbud] TCP server received exit");
+                    return;
+                }
+            }
+
+            eprintln!("[lockbud] client disconnected");
+        }
+    })
+}
+
+fn write_response(stream: &mut std::net::TcpStream, response: Response) {
+    match serde_json::to_string(&response) {
+        Ok(line) => {
+            let _ = writeln!(stream, "{line}");
+            let _ = stream.flush();
+        }
+        Err(err) => {
+            let fallback = Response {
+                id: response.id,
+                ok: false,
+                result: None,
+                error: Some(format!("failed to serialize response: {err}")),
+            };
+
+            if let Ok(line) = serde_json::to_string(&fallback) {
+                let _ = writeln!(stream, "{line}");
+                let _ = stream.flush();
+            }
+        }
+    }
+}
+
+struct LiveSession<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    // Later add caches here.
+    // sync_adts_cache: Option<Vec<SyncAdtView>>,
+    // body_cache: HashMap<DefId, BodySummary>,
+    // resource_cache: HashMap<FunctionId, ResourceSummary>,
+}
+
+impl<'tcx> LiveSession<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>) -> Self {
+        Self { tcx }
+    }
+
+    fn handle_request(&mut self, request: Request) -> Response {
+        match request.method.as_str() {
+            "ping" => Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!("pong")),
+                error: None,
+            },
+
+            "sync_adts" => self.handle_sync_adts(request.id),
+
+            "exit" => Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!("bye")),
+                error: None,
+            },
+
+            other => Response {
+                id: request.id,
+                ok: false,
+                result: None,
+                error: Some(format!("unknown method `{other}`")),
+            },
+        }
+    }
+
+    fn handle_sync_adts(&mut self, id: u64) -> Response {
+        let Some(sync_adts) = SyncAdts::collect(self.tcx) else {
+            return Response {
+                id,
+                ok: true,
+                result: Some(serde_json::json!([])),
+                error: None,
+            };
+        };
+
+        let views: Vec<SyncAdtView> = sync_adts
+            .sync_adts
+            .into_iter()
+            .map(|adt| {
+                // Replace these fields with your real SyncAdt structure.
+                SyncAdtView {
+                    name: format!("{:?}", adt),
+                    def_path: format!("{:?}", adt),
+                }
+            })
+            .collect();
+
+        Response {
+            id,
+            ok: true,
+            result: Some(serde_json::to_value(views).unwrap()),
+            error: None,
+        }
+    }
+}
+
+fn main_single() -> ExitCode {
+    let rustc_args: Vec<String> = env::args().collect();
+    match run_with_tcx!(&rustc_args, run_resource_plugin) {
+        Ok(_) | Err(CompilerError::Skipped | CompilerError::Interrupted(_)) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+#[allow(dead_code)]
 fn run_ctx_demo<'tcx>(tcx: TyCtxt<'tcx>) -> ControlFlow<()> {
     if let Some(sync_adts) = SyncAdts::collect(tcx) {
         for (sync_adt, sync_kind) in sync_adts.sync_adts {
@@ -164,51 +331,248 @@ fn run_ctx_demo<'tcx>(tcx: TyCtxt<'tcx>) -> ControlFlow<()> {
     ControlFlow::Continue(())
 }
 
-// fn run_demo() -> ControlFlow<()> {
-//     let local_crate = rustc_public::local_crate();
-//     let crate_name = local_crate.name;
-//     eprintln!("local: {}", crate_name);
-//     let external_crates = rustc_public::external_crates();
-//     for external_crate: Crate in external_crates {
-//         eprintln!("external: {}", external_crate.name);
-//     }
-//     ControlFlow::Continue(())
-// }
-
-fn run_resource_plugin() -> ControlFlow<()> {
+fn run_resource_plugin(tcx: TyCtxt<'_>) -> ControlFlow<()> {
     let local_crate = rustc_public::local_crate();
     let crate_name = local_crate.name;
-    eprintln!("Analyzing {}", crate_name);
-    // if !should_analyze_crate(&crate_name) {
-    //     return ControlFlow::Continue(());
-    // }
+    if !should_analyze_crate(&crate_name) {
+        return ControlFlow::Continue(());
+    }
 
     let mono_items = collect_local_instances();
     if mono_items.is_empty() {
         return ControlFlow::Continue(());
     }
-    eprintln!("Mono items: {}", mono_items.len());
+    if let Some(sync_adts) = SyncAdts::collect(tcx) {
+        for sync_adt in sync_adts.sync_adts {
+            eprintln!("{:?}", sync_adt);
+        }
+    }
 
-    // let analysis = ResourceIdentityAnalysis::new();
-    // let flow = analysis.analyze_crate(&mono_items);
-    // emit_resource_report(&crate_name, &flow);
+    let analysis = ResourceIdentityAnalysis::new();
+    let flow = analysis.analyze_crate(&mono_items);
+    emit_resource_report(&crate_name, &flow);
 
     ControlFlow::Continue(())
 }
 
 fn should_analyze_crate(crate_name: &str) -> bool {
-    let requested = env::var("LOCKBUD_TARGET_CRATE")
-        .or_else(|_| env::var("TARGET_CRATE_NAME"))
-        .ok()
-        .map(|name| normalize_crate_name(&name));
-
-    requested
-        .as_deref()
-        .map_or(true, |target| target == normalize_crate_name(crate_name))
+    AnalysisScope::from_env().allows(crate_name)
 }
 
 fn normalize_crate_name(name: &str) -> String {
     name.replace('-', "_")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnalysisScopeKind {
+    Workspace,
+    LocalOnly,
+    All,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnalysisScopeBase {
+    Workspace,
+    LocalOnly,
+}
+
+#[derive(Clone, Debug)]
+struct AnalysisScope {
+    kind: AnalysisScopeKind,
+    custom_base: AnalysisScopeBase,
+    local_targets: HashSet<String>,
+    third_party_allowlist: HashSet<String>,
+    workspace_roots: Vec<String>,
+}
+
+impl AnalysisScope {
+    fn from_env() -> Self {
+        Self {
+            kind: env_scope_kind(),
+            custom_base: env_scope_base(),
+            local_targets: env_crate_list(&[
+                "LOCKBUD_LOCAL_CRATE",
+                "LOCKBUD_TARGET_CRATE",
+                "TARGET_CRATE_NAME",
+            ]),
+            third_party_allowlist: env_crate_list(&[
+                "LOCKBUD_THIRD_PARTY_ALLOWLIST",
+                "LOCKBUD_ALLOWLIST",
+            ]),
+            workspace_roots: env_path_list(&["LOCKBUD_WORKSPACE_ROOTS", "LOCKBUD_WORKSPACE_ROOT"]),
+        }
+    }
+
+    fn allows(&self, crate_name: &str) -> bool {
+        match self.kind {
+            AnalysisScopeKind::Workspace => self.is_workspace_crate(crate_name),
+            AnalysisScopeKind::LocalOnly => self.is_local_crate(crate_name),
+            AnalysisScopeKind::All => true,
+            AnalysisScopeKind::Custom => {
+                let base_allows = match self.custom_base {
+                    AnalysisScopeBase::Workspace => self.is_workspace_crate(crate_name),
+                    AnalysisScopeBase::LocalOnly => self.is_local_crate(crate_name),
+                };
+                base_allows || self.is_allowlisted_third_party(crate_name)
+            }
+        }
+    }
+
+    fn is_local_crate(&self, crate_name: &str) -> bool {
+        let normalized = normalize_crate_name(crate_name);
+        if !self.local_targets.is_empty() {
+            self.local_targets.contains(&normalized)
+        } else {
+            is_cargo_primary_package()
+        }
+    }
+
+    fn is_workspace_crate(&self, crate_name: &str) -> bool {
+        self.is_local_crate(crate_name) || self.manifest_dir_is_in_workspace()
+    }
+
+    fn is_allowlisted_third_party(&self, crate_name: &str) -> bool {
+        self.third_party_allowlist
+            .contains(&normalize_crate_name(crate_name))
+    }
+
+    fn manifest_dir_is_in_workspace(&self) -> bool {
+        let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else {
+            return false;
+        };
+        self.workspace_roots
+            .iter()
+            .any(|root| manifest_dir == *root || manifest_dir.starts_with(&format!("{root}/")))
+    }
+}
+
+fn env_scope_kind() -> AnalysisScopeKind {
+    match env::var("LOCKBUD_ANALYSIS_SCOPE")
+        .or_else(|_| env::var("LOCKBUD_SCOPE"))
+        .unwrap_or_else(|_| "workspace".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "local" | "local-only" | "local_only" => AnalysisScopeKind::LocalOnly,
+        "all" => AnalysisScopeKind::All,
+        "custom" => AnalysisScopeKind::Custom,
+        _ => AnalysisScopeKind::Workspace,
+    }
+}
+
+fn env_scope_base() -> AnalysisScopeBase {
+    match env::var("LOCKBUD_ANALYSIS_BASE")
+        .or_else(|_| env::var("LOCKBUD_SCOPE_BASE"))
+        .unwrap_or_else(|_| "workspace".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "local" | "local-only" | "local_only" => AnalysisScopeBase::LocalOnly,
+        _ => AnalysisScopeBase::Workspace,
+    }
+}
+
+fn env_crate_list(keys: &[&str]) -> HashSet<String> {
+    keys.iter()
+        .filter_map(|key| env::var(key).ok())
+        .flat_map(|value| split_env_list(&value).into_iter())
+        .map(|name| normalize_crate_name(&name))
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn env_path_list(keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .filter_map(|key| env::var(key).ok())
+        .flat_map(|value| split_env_list(&value).into_iter())
+        .map(trim_trailing_slashes)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+fn split_env_list(value: &str) -> Vec<String> {
+    value
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn trim_trailing_slashes(path: String) -> String {
+    let trimmed = path.trim_end_matches('/').to_string();
+    if trimmed.is_empty() { path } else { trimmed }
+}
+
+fn is_cargo_primary_package() -> bool {
+    env::var("CARGO_PRIMARY_PACKAGE").is_ok_and(|value| value == "1")
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn scope(
+        kind: AnalysisScopeKind,
+        custom_base: AnalysisScopeBase,
+        local_targets: &[&str],
+        third_party_allowlist: &[&str],
+    ) -> AnalysisScope {
+        AnalysisScope {
+            kind,
+            custom_base,
+            local_targets: local_targets
+                .iter()
+                .map(|name| normalize_crate_name(name))
+                .collect(),
+            third_party_allowlist: third_party_allowlist
+                .iter()
+                .map(|name| normalize_crate_name(name))
+                .collect(),
+            workspace_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_only_scope_uses_local_targets() {
+        let scope = scope(
+            AnalysisScopeKind::LocalOnly,
+            AnalysisScopeBase::Workspace,
+            &["my-crate"],
+            &[],
+        );
+
+        assert!(scope.allows("my_crate"));
+        assert!(!scope.allows("dependency"));
+    }
+
+    #[test]
+    fn all_scope_includes_third_party() {
+        let scope = scope(
+            AnalysisScopeKind::All,
+            AnalysisScopeBase::Workspace,
+            &["my-crate"],
+            &[],
+        );
+
+        assert!(scope.allows("my_crate"));
+        assert!(scope.allows("dependency"));
+    }
+
+    #[test]
+    fn custom_scope_combines_base_and_allowlist() {
+        let scope = scope(
+            AnalysisScopeKind::Custom,
+            AnalysisScopeBase::LocalOnly,
+            &["my-crate"],
+            &["third-party"],
+        );
+
+        assert!(scope.allows("my_crate"));
+        assert!(scope.allows("third_party"));
+        assert!(!scope.allows("other_dependency"));
+    }
 }
 
 fn collect_local_instances() -> Vec<Instance> {

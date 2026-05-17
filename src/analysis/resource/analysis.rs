@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use rustc_public::CrateDef;
 use rustc_public::mir::mono::Instance;
@@ -110,7 +110,6 @@ impl ResourceIdentityAnalysis {
 
         let mut callgraph = CallGraph::default();
         callgraph.analyze(mono_items);
-        eprintln!("CallGraph finished");
 
         let mut result = CrateResourceFlow::default();
 
@@ -129,56 +128,81 @@ impl ResourceIdentityAnalysis {
     }
 
     pub fn analyze_body(&self, function: &str, body: &Body) -> LocalResourceFlow {
-        eprintln!("analyzing body: {}", function);
-        eprintln!("body: {:?}", body);
         let cfg = ControlFlowGraph::new(body);
         let locals = body.locals();
         let mut flow = LocalResourceFlow::new();
         seed_argument_resources(function, body, &mut flow);
 
-        // Fixpoint: re-run until no new facts are discovered (monotonic).
-        loop {
-            let before_size = flow.state_size();
+        let mut worklist = VecDeque::from([cfg.entry]);
+        let mut visited = vec![false; body.blocks.len()];
+        let mut iterations = 0usize;
+        let iteration_budget = body.blocks.len().saturating_mul(64).max(1024);
 
-            for (bb, block) in body.blocks.iter().enumerate() {
-                for (stmt_idx, stmt) in block.statements.iter().enumerate() {
-                    let loc = MirLocation::from_statement(bb, stmt_idx);
-                    flow.set_current_span(stmt.span.diagnostic());
-                    match &stmt.kind {
-                        StatementKind::Assign(dst, rvalue) => {
-                            self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
-                        }
-                        StatementKind::StorageDead(local) => {
-                            flow.borrow_origin.remove(local);
-                        }
-                        StatementKind::SetDiscriminant { .. }
-                        | StatementKind::FakeRead(_, _)
-                        | StatementKind::StorageLive(_)
-                        | StatementKind::Retag(_, _)
-                        | StatementKind::PlaceMention(_)
-                        | StatementKind::AscribeUserType { .. }
-                        | StatementKind::Coverage(_)
-                        | StatementKind::Intrinsic(_)
-                        | StatementKind::ConstEvalCounter
-                        | StatementKind::Nop => {}
+        while let Some(bb) = worklist.pop_front() {
+            iterations += 1;
+            if bb >= body.blocks.len() {
+                continue;
+            }
+
+            let before_size = flow.state_size();
+            let first_visit = !visited[bb];
+            visited[bb] = true;
+
+            let block = &body.blocks[bb];
+            for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+                let loc = MirLocation::from_statement(bb, stmt_idx);
+                flow.set_current_span(stmt.span.diagnostic());
+                match &stmt.kind {
+                    StatementKind::Assign(dst, rvalue) => {
+                        self.process_assignment(function, loc, locals, &mut flow, dst, rvalue);
+                    }
+                    // This resource analysis is a monotone may-analysis over
+                    // resource identities. Killing borrow facts globally here
+                    // makes loop bodies oscillate and is unsound without
+                    // per-block state, so StorageDead is intentionally ignored.
+                    StatementKind::StorageDead(_) => {}
+                    StatementKind::SetDiscriminant { .. }
+                    | StatementKind::FakeRead(_, _)
+                    | StatementKind::StorageLive(_)
+                    | StatementKind::Retag(_, _)
+                    | StatementKind::PlaceMention(_)
+                    | StatementKind::AscribeUserType { .. }
+                    | StatementKind::Coverage(_)
+                    | StatementKind::Intrinsic(_)
+                    | StatementKind::ConstEvalCounter
+                    | StatementKind::Nop => {}
+                }
+            }
+
+            flow.set_current_span(block.terminator.span.diagnostic());
+            self.process_terminator(
+                function,
+                MirLocation::from_terminator(bb),
+                locals,
+                &mut flow,
+                &block.terminator.kind,
+            );
+
+            if first_visit || flow.state_size() != before_size {
+                let mut successors = cfg.successors(bb);
+                successors.sort_unstable();
+                for successor in successors {
+                    if successor < body.blocks.len() {
+                        worklist.push_back(successor);
                     }
                 }
-
-                flow.set_current_span(block.terminator.span.diagnostic());
-                self.process_terminator(
-                    function,
-                    MirLocation::from_terminator(bb),
-                    locals,
-                    &mut flow,
-                    &block.terminator.kind,
-                );
             }
-            if flow.state_size() == before_size {
+
+            if iterations > iteration_budget {
+                flow.warnings
+                    .push(super::warning::ResourceWarning::UnsupportedMir {
+                        loc: MirLocation::from_terminator(bb),
+                        form: "worklist".to_string(),
+                        reason: "resource worklist exceeded iteration budget".to_string(),
+                    });
                 break;
             }
         }
-
-        let _ = &cfg; // CFG available for future worklist-based iteration
         flow
     }
 
@@ -324,7 +348,10 @@ impl ResourceIdentityAnalysis {
             Rvalue::Len(_) | Rvalue::Discriminant(_) => {}
         }
 
-        if let Ok(ty) = dst.ty(locals) {
+        let dst_place = AbstractPlace::from_mir_place(dst);
+        if !has_raw_resource_fact(flow, &dst_place)
+            && let Ok(ty) = dst.ty(locals)
+        {
             let ty_string = format!("{ty:?}");
             if let Some(kind) = classify_resource_kind_by_name(&ty_string) {
                 let resource = ResourceId::new(
@@ -335,7 +362,7 @@ impl ResourceIdentityAnalysis {
                     },
                     Confidence::Heuristic,
                 );
-                flow.insert_contained(AbstractPlace::from_mir_place(dst), resource);
+                flow.insert_contained(dst_place, resource);
             }
         }
         let _ = function;
@@ -493,7 +520,9 @@ impl ResourceIdentityAnalysis {
         if has_resources {
             flow.unknown_call(loc, callee, arg_places);
         }
-        if let Some(ty) = dest_ty_string(&dest, locals) {
+        if !has_raw_resource_fact(flow, &dest)
+            && let Some(ty) = dest_ty_string(&dest, locals)
+        {
             if classify_resource_kind_by_name(&ty).is_some() {
                 flow.insert_direct(
                     dest,
@@ -577,6 +606,12 @@ fn operand_place(operand: &Operand) -> Option<AbstractPlace> {
         Operand::Copy(place) | Operand::Move(place) => Some(AbstractPlace::from_mir_place(place)),
         Operand::Constant(_) | Operand::RuntimeChecks(_) => None,
     }
+}
+
+fn has_raw_resource_fact(flow: &LocalResourceFlow, place: &AbstractPlace) -> bool {
+    flow.direct.get(place).is_some_and(|set| !set.is_empty())
+        || flow.contained.get(place).is_some_and(|set| !set.is_empty())
+        || flow.guards.get(place).is_some_and(|set| !set.is_empty())
 }
 
 fn filter_resources(resources: &ResourceSet, keep: impl Fn(&ResourceId) -> bool) -> ResourceSet {

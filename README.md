@@ -226,13 +226,35 @@ Memory and Panic Location Detectors
 
 See Announcements.
 
+<<<<<<< HEAD
 ## Results
 Found dozens of bugs in many repositories: openethereum, grin, winit, sonic, lighthouse, etc.
 Some of the repositories are dependencies of other large projects.
 We try to strike a balance between FP and FN to make the detector usable.
+=======
+Detection scope is configured with environment variables so Cargo/rustc args are
+not polluted:
+
+- `LOCKBUD_ANALYSIS_SCOPE=workspace`: analyze workspace crates only. This is the
+  default. `LOCKBUD_SCOPE` is accepted as a shorter alias.
+- `LOCKBUD_ANALYSIS_SCOPE=local-only`: analyze only the local target crate.
+- `LOCKBUD_ANALYSIS_SCOPE=all`: include third-party dependency crates. This is
+  usually noisy and not recommended.
+- `LOCKBUD_ANALYSIS_SCOPE=custom`: analyze a local/workspace base plus an
+  allowlist of third-party crates. Set `LOCKBUD_ANALYSIS_BASE=local-only` or
+  `LOCKBUD_ANALYSIS_BASE=workspace`, then set
+  `LOCKBUD_THIRD_PARTY_ALLOWLIST=crate_a,crate_b`.
+
+`LOCKBUD_TARGET_CRATE` narrows the local target crate and is still supported.
+The older `TARGET_CRATE_NAME` environment variable is also supported for
+compatibility with `run_demo.sh`. For workspace scope, optional
+`LOCKBUD_WORKSPACE_ROOTS=/path/one,/path/two` can mark path dependencies as
+workspace crates when Cargo does not expose enough primary-package information.
+>>>>>>> c8d6aba (1. feature: add env for analysis scope: Workspace, LocalOnly, etc.)
 
 Some typical Bugs detected and fixed (one PR may fix multiple bugs) in the follwing list. For a complete bug report list, please refer to `Data/BugReport.xlsx`. 
 
+<<<<<<< HEAD
 1. https://github.com/openethereum/openethereum/pull/289
 2. https://github.com/openethereum/parity-ethereum/pull/11764
 3. https://github.com/sigp/lighthouse/pull/1241
@@ -249,6 +271,14 @@ Some typical Bugs detected and fixed (one PR may fix multiple bugs) in the follw
 14. https://github.com/solana-labs/solana/pull/26053
 15. https://github.com/qdrant/qdrant/issues/724
 16. https://github.com/apache/incubator-teaclave-sgx-sdk/pull/269
+=======
+```bash
+LOCKBUD_ANALYSIS_SCOPE=local-only \
+LOCKBUD_TARGET_CRATE=rwlock_read_write \
+RUSTC="$PWD/target/debug/lockbud-stable" \
+cargo check --manifest-path toys/rwlock-read-write/Cargo.toml
+```
+>>>>>>> c8d6aba (1. feature: add env for analysis scope: Workspace, LocalOnly, etc.)
 
 ## Disclaimer
 
@@ -260,5 +290,148 @@ The authors and contributors of this project do not endorse or encourage the use
 
 By using this open-source project, you acknowledge and agree to the terms of this disclaimer. If you do not agree with the terms of this disclaimer, you should not use this project.
 
-## License
-The lockbud Project is licensed under BSD-3.
+The `toys/` directory contains small crates used as smoke tests for the analyzer.
+To check one toy:
+
+```bash
+cargo clean --manifest-path toys/lock-closure/Cargo.toml
+LOCKBUD_TARGET_CRATE=lock_closure \
+RUSTC="$PWD/target/debug/lockbud-stable" \
+cargo check --manifest-path toys/lock-closure/Cargo.toml
+```
+
+To sweep the small toy crates:
+
+```bash
+for manifest in toys/*/Cargo.toml; do
+  dir="${manifest%/Cargo.toml}"
+  case "$dir" in
+    toys/reth) echo "SKIP $dir"; continue ;;
+  esac
+
+  name=$(awk -F'"' '/^name = / { print $2; exit }' "$manifest")
+  echo "CHECK $dir"
+  cargo clean --manifest-path "$manifest" >/tmp/lockbud-toy-clean.log 2>&1
+  LOCKBUD_ANALYSIS_SCOPE=local-only \
+  LOCKBUD_TARGET_CRATE="$name" \
+  RUSTC="$PWD/target/debug/lockbud-stable" \
+  cargo check --manifest-path "$manifest"
+done
+```
+
+`toys/reth` is a large external workspace and is usually skipped for quick local
+validation.
+
+## Code Structure
+
+Top-level files:
+
+- `src/main.rs`: rustc wrapper/plugin entrypoint. It filters the target crate,
+  collects local MIR instances, runs `ResourceIdentityAnalysis`, and emits the
+  current text report.
+- `src/analysis.rs`: analysis module root and re-exports.
+- `src/analysis/callgraph.rs`: call graph construction over MIR call
+  terminators.
+- `src/analysis/dataflow/`: generic dataflow analyses such as liveness,
+  reaching definitions, and available expressions.
+- `src/analysis/dominator.rs`: dominator and post-dominator utilities.
+- `src/analysis/extension.rs`: MIR control-flow graph helpers.
+- `src/analysis/pointsto/andersen.rs`: older Andersen-style pointer analysis.
+  It is kept in the tree but is not the center of the resource analysis.
+- `src/interest/`: older type-interest matching experiments. The current plugin
+  binary does not wire this module.
+
+Resource identity analysis:
+
+- `src/analysis/resource/resource.rs`: resource identity types:
+  `ResourceId`, `ResourceKey`, `ResourceKind`, `ResourceOrigin`, confidence, and
+  atomic/channel classifications.
+- `src/analysis/resource/handle.rs`: handle categories such as mutex guards,
+  rwlock guards, channel endpoints, access modes, and release rules.
+- `src/analysis/resource/classifier.rs`: layered type/function classifier
+  scaffolding. Exact DefId-based classification is the intended direction;
+  current matching still uses name heuristics as fallback.
+- `src/analysis/resource/operation_summary.rs`: declarative operation-summary
+  model for future call-transfer rules.
+- `src/analysis/resource/place.rs`: abstract MIR place model.
+- `src/analysis/resource/operation.rs`: observed resource operation events.
+- `src/analysis/resource/escape.rs`: resource escape facts.
+- `src/analysis/resource/warning.rs`: analysis warnings.
+- `src/analysis/resource/local_flow.rs`: local resource propagation maps,
+  transfer rules, operation recording, escape recording, and unit tests for the
+  first resource scenarios.
+- `src/analysis/resource/global_index.rs`: static/global resource index.
+- `src/analysis/resource/struct_index.rs`: struct-field resource index.
+- `src/analysis/resource/summary.rs`: grouping helpers and ADT-level summary
+  types.
+- `src/analysis/resource/query.rs`: resource-set comparison, including
+  `MustSame`, `MaySame`, `MustDifferent`, and `Unknown`.
+- `src/analysis/resource/analysis.rs`: MIR body traversal and call-summary
+  application.
+
+## What It Can Achieve
+
+The current implementation is useful for building evidence about concurrency
+resource use:
+
+- Identify local resources constructed with known constructors, such as
+  `Mutex::new`, `RwLock::new`, `Atomic*::new`, `Condvar::new`, `Barrier::new`,
+  `Once::new`, and `OnceLock::new`.
+- Propagate resources through moves, copies, borrows, wrapper construction,
+  clone-like calls, tuple/aggregate fields, and closure captures.
+- Connect `Mutex::lock`, `RwLock::read`, `RwLock::write`, atomic operations,
+  channel operations, and thread spawn calls back to the resource sets currently
+  known at the receiver.
+- Mark resources as captured by closure, sent to thread, returned, stored in
+  struct fields, or passed to unknown calls.
+- Group operations by resource identity in unit-level APIs.
+- Provide a foundation for ADT-level checks such as "shared-reference methods on
+  the same struct acquire fields in conflicting order."
+
+## Gotchas and Limitations
+
+This analyzer is not yet a sound concurrency verifier.
+
+- Type and function classification is still mostly string/name based. This can
+  be confused by aliases, re-exports, wrapper types, user-defined primitives, or
+  names that merely contain words like `Mutex`.
+- Exact `DefId`/stable identity classification is planned but not implemented
+  as the primary classifier.
+- Unknown calls do not invent general alias edges and do not assume the return
+  value aliases argument 0. They record escape/warning facts instead.
+- The old Andersen analysis remains in the repository, but the resource analysis
+  is not built around it.
+- The current report is stderr text, not a stable JSON or SARIF output format.
+- Cargo caching matters. If a crate is already fresh, Cargo may not invoke rustc,
+  so the plugin will not run.
+- The resource model is conservative around unsupported MIR forms. It should add
+  warnings/TODOs rather than panic, but coverage is still incomplete.
+- Async runtimes, parking_lot, crossbeam, tokio, and flume are only partially
+  represented in the classifier scaffolding.
+- ADT shared-method analysis is present as data structures and first detector
+  logic, but it is not yet a polished end-user report.
+- The analysis operates on MIR available through the current `rustc_public` API,
+  so changes in nightly Rust can break it.
+
+## Development Notes
+
+When changing the resource analysis, use this minimum loop:
+
+```bash
+cargo fmt
+cargo check
+cargo test
+cargo build
+```
+
+Then run at least one toy through the rebuilt plugin:
+
+```bash
+cargo clean --manifest-path toys/lock-closure/Cargo.toml
+LOCKBUD_TARGET_CRATE=lock_closure \
+RUSTC="$PWD/target/debug/lockbud-stable" \
+cargo check --manifest-path toys/lock-closure/Cargo.toml
+```
+
+Keep changes scoped. Do not delete the old Andersen module unless there is a
+separate task for that migration.
